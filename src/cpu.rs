@@ -1,0 +1,204 @@
+use crate::gguf::{Tensor, Weights};
+
+fn quantize(x: &[f32; 32]) -> ([i8; 32], f32) {
+    let d = x.iter().fold(0f32, |a, b| a.max(b.abs())) / 127.;
+    if d == 0. {
+        return ([0; 32], 0.);
+    }
+    (std::array::from_fn(|i| (x[i] / d).round() as i8), d)
+}
+
+fn linear(w: &Tensor, x: &[f32]) -> Vec<f32> {
+    let input: Vec<_> = x.as_chunks::<32>().0.iter().map(quantize).collect();
+    w.blocks
+        .chunks_exact(input.len())
+        .map(|row| {
+            row.iter()
+                .zip(&input)
+                .map(|((q, d), (a, s))| {
+                    let mut sum = 0i32;
+                    for i in 0..32 {
+                        sum += q[i] as i32 * a[i] as i32;
+                    }
+                    sum as f32 * d * s
+                })
+                .sum()
+        })
+        .collect()
+}
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+fn norm(x: &[f32], w: &Tensor) -> Vec<f32> {
+    let inv = (dot(x, x) / x.len() as f32 + 1e-5).sqrt().recip();
+    x.iter().zip(&w.floats).map(|(v, s)| v * inv * s).collect()
+}
+fn silu(x: f32) -> f32 {
+    x / (1. + (-x).exp())
+}
+
+fn rope(x: &mut [f32], pos: usize) {
+    for head in x.as_chunks_mut::<64>().0 {
+        for i in 0..32 {
+            let (s, c) = (pos as f32 * 1e11f32.powf(-(i as f32) / 32.)).sin_cos();
+            let (a, b) = (head[i], head[i + 32]);
+            head[i] = a * c - b * s;
+            head[i + 32] = a * s + b * c;
+        }
+    }
+}
+
+struct Layer<'a> {
+    weights: std::collections::HashMap<&'a str, &'a Tensor>,
+    kv: Vec<(Vec<f32>, Vec<f32>)>,
+    history: Vec<[f32; 4]>,
+    state: Vec<[f32; 64]>,
+}
+impl Layer<'_> {
+    fn attention(&mut self, x: &[f32]) -> Vec<f32> {
+        let w = &self.weights;
+        let mut q = linear(w["attn_q.weight"], x);
+        let mut k = linear(w["attn_k.weight"], x);
+        rope(&mut q, self.kv.len());
+        rope(&mut k, self.kv.len());
+        self.kv.push((k, linear(w["attn_v.weight"], x)));
+        let mut y = vec![0.; 512];
+        for (h, query) in q.as_chunks::<64>().0.iter().enumerate() {
+            let offset = h / 4 * 64;
+            let mut scores: Vec<_> = self
+                .kv
+                .iter()
+                .map(|(k, _)| dot(query, &k[offset..offset + 64]) / 8.)
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            for s in &mut scores {
+                *s = (*s - max).exp();
+            }
+            let total: f32 = scores.iter().sum();
+            for ((_, v), score) in self.kv.iter().zip(scores) {
+                for j in 0..64 {
+                    y[64 * h + j] += score / total * v[offset + j];
+                }
+            }
+        }
+        linear(w["attn_output.weight"], &y)
+    }
+
+    fn mamba(&mut self, x: &[f32]) -> Vec<f32> {
+        let w = &self.weights;
+        let input = linear(w["ssm_in.weight"], x);
+        // Projection order: gate, convolution input (X, B, C), time steps.
+        let (gate, rest) = input.split_at(768);
+        let (xbc, dt) = rest.split_at(896);
+        let mut conv = [0.; 896];
+        for (i, hist) in self.history.iter_mut().enumerate() {
+            hist.rotate_left(1);
+            hist[3] = xbc[i];
+            conv[i] = silu(
+                dot(hist, &w["ssm_conv1d.weight"].floats[i * 4..i * 4 + 4])
+                    + w["ssm_conv1d.bias"].floats[i],
+            );
+        }
+        let (values, bc) = conv.split_at(768);
+        let (b, c) = bc.split_at(64);
+        let mut y = [0.; 768];
+        for (h, &step) in dt.iter().enumerate() {
+            let t = step + w["ssm_dt.bias"].floats[h];
+            let delta = t.max(0.) + (-t.abs()).exp().ln_1p();
+            let decay = (delta * w["ssm_a"].floats[h]).exp();
+            for i in h * 32..h * 32 + 32 {
+                let state = &mut self.state[i];
+                for j in 0..64 {
+                    state[j] = decay * state[j] + delta * values[i] * b[j];
+                }
+                y[i] = (dot(state, c) + values[i] * w["ssm_d"].floats[h]) * silu(gate[i]);
+            }
+        }
+        linear(w["ssm_out.weight"], &y)
+    }
+    fn forward(&mut self, x: &mut [f32]) {
+        let input = norm(x, self.weights["attn_norm.weight"]);
+        let a = self.attention(&input);
+        let m = self.mamba(&input);
+        for i in 0..512 {
+            x[i] += a[i] + m[i];
+        }
+        let w = &self.weights;
+        let input = norm(x, w["ffn_norm"]);
+        let mut up = linear(w["ffn_up.weight"], &input);
+        let gate = linear(w["ffn_gate.weight"], &input);
+        for i in 0..768 {
+            up[i] *= silu(gate[i]);
+        }
+        let down = linear(w["ffn_down.weight"], &up);
+        for i in 0..512 {
+            x[i] += down[i];
+        }
+    }
+}
+pub struct Engine<'a> {
+    layers: Vec<Layer<'a>>,
+    embedding: &'a Tensor,
+    output_norm: &'a Tensor,
+}
+impl<'a> Engine<'a> {
+    pub fn new(w: &'a Weights) -> Self {
+        let layers = (0..24)
+            .map(|i| {
+                let prefix = format!("blk.{i}.");
+                Layer {
+                    weights: w
+                        .iter()
+                        .filter_map(|(name, t)| name.strip_prefix(&prefix).map(|key| (key, t)))
+                        .collect(),
+                    kv: vec![],
+                    history: vec![[0.; 4]; 896],
+                    state: vec![[0.; 64]; 768],
+                }
+            })
+            .collect();
+        Self {
+            layers,
+            embedding: &w["token_embd.weight"],
+            output_norm: &w["output_norm.weight"],
+        }
+    }
+    pub fn step(&mut self, id: usize, sample: bool) -> usize {
+        let mut x: Vec<_> = self.embedding.blocks[id * 16..id * 16 + 16]
+            .iter()
+            .flat_map(|(q, d)| q.map(|v| v as f32 * d))
+            .collect();
+        for layer in &mut self.layers {
+            layer.forward(&mut x);
+        }
+        if !sample {
+            return 0;
+        }
+        let logits = linear(self.embedding, &norm(&x, self.output_norm));
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn zero_block() {
+        assert_eq!(quantize(&[0.; 32]), ([0; 32], 0.));
+    }
+    #[test]
+    fn signed_dot_applies_each_blocks_scale() {
+        let w = Tensor {
+            floats: vec![],
+            blocks: vec![([-128; 32], 0.5), ([127; 32], 0.25)],
+        };
+        let mut x = [127.; 64];
+        x[32..].fill(-254.);
+        assert_eq!(linear(&w, &x), [32. * (-64. * 127. - 127. * 0.25 * 254.)]);
+    }
+}
