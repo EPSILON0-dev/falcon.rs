@@ -65,6 +65,9 @@ pub struct Args {
     /// Measure CUDA decode throughput over 64 steps after a 20-token prompt.
     #[arg(long, help_heading="Benchmark", conflicts_with_all=["server","prompt","device_list"])]
     pub benchmark: bool,
+    /// Decode N steps before reading GPU results (1–64, default 1).
+    #[arg(long, help_heading="Benchmark", requires="benchmark", value_parser=clap::value_parser!(u32).range(1..=64))]
+    pub sync_every: Option<u32>,
     /// Write generated token IDs as a JSON array.
     #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
     pub trace: Option<std::path::PathBuf>,
@@ -83,6 +86,9 @@ pub struct Args {
     /// Overlap attention and Mamba. Enables graph replay.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_parallel: bool,
+    /// Use FP16 Tensor Core projections with FP32 accumulation (SM 8.0+).
+    #[arg(long, help_heading = "CUDA", conflicts_with = "cuda_async")]
+    pub cuda_fp16: bool,
     /// Double-buffer weight loads on Tensor Cores. Experimental, slower on RTX 4060 Ti.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_async: bool,
@@ -99,7 +105,8 @@ impl Args {
             || self.cuda_i8
             || self.cuda_graphs
             || self.cuda_parallel
-            || self.cuda_async;
+            || self.cuda_async
+            || self.cuda_fp16;
         let require_cuda = cuda_flags || self.benchmark || runtime == Some(Cuda);
         if require_cuda && runtime == Some(Cpu) {
             return Err("CUDA options and --benchmark cannot be used with CPU".into());

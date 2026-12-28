@@ -180,6 +180,7 @@ pub struct Engine {
     fence: Ctx,
     capture: Ctx,
     tensor: bool,
+    fp16: bool,
     ops: Vec<Op>,
     prefill_end: usize,
     meta: DevicePtr,
@@ -244,6 +245,22 @@ impl Engine {
     fn matrix(&mut self, t: &Tensor, rows: usize, cols: usize) -> Result<(DevicePtr, DevicePtr)> {
         if t.blocks.len() != rows * cols / 32 || rows % 8 != 0 {
             return Err("Unexpected CUDA matrix shape".into());
+        }
+        if self.fp16 {
+            // Pack each 8x16 weight tile as two half2 registers per lane.
+            let mut data = vec![0u16; rows * cols];
+            for (r, blocks) in t.blocks.chunks_exact(cols / 32).enumerate() {
+                for (b, (block, scale)) in blocks.iter().enumerate() {
+                    for (j, &v) in block.iter().enumerate() {
+                        let offset = ((b * 2 + j / 16) * rows + r / 8 * 8) * 16
+                            + j % 16 / 8 * 64
+                            + r % 8 * 8
+                            + j % 8;
+                        data[offset] = half::f16::from_f32(v as f32 * scale).to_bits();
+                    }
+                }
+            }
+            return Ok((self.alloc(data.len() * 2, Some(data.as_ptr().cast()))?, 0));
         }
         let mut q = vec![0i8; rows * cols];
         let mut d = vec![0f32; t.blocks.len()];
@@ -313,7 +330,8 @@ impl Engine {
                 "context creation",
             )?;
         }
-        let tensor = major >= 8 && capacity >= 16;
+        let fp16 = args.cuda_fp16;
+        let tensor = major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
             graphs: [(0, ptr::null_mut()); 2],
             previous: [0; 2],
@@ -321,6 +339,7 @@ impl Engine {
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
             tensor,
+            fp16,
             driver,
             context,
             module: ptr::null_mut(),
@@ -335,6 +354,9 @@ impl Engine {
         };
         let int8 = args.kv_cache_format == Some(crate::cli::Format::Int8);
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if fp16 && !tensor {
+            return Err("FP16 projections require SM 8.0+".into());
+        }
         let base = std::env::temp_dir().join(format!(
             "falcon-cuda-{}-{}",
             std::process::id(),
@@ -374,6 +396,7 @@ impl Engine {
                 },
                 "-S",
             ])
+            .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
             .arg(format!("-DTENSOR={}", u8::from(tensor)))
             .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
             .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
@@ -431,8 +454,8 @@ impl Engine {
     fn setup(&mut self, w: &Weights, int8: bool, half_state: bool, i8_state: bool) -> Result<()> {
         let c = self.capacity;
         let context = self.context_len;
-        self.meta = self.alloc((c * 4 + 1) * 4, None)?;
-        self.result = self.alloc(c * 4, None)?;
+        self.meta = self.alloc(c * 5 * 4, None)?;
+        self.result = self.alloc(c * 64 * 4, None)?;
         let meta = self.meta;
         macro_rules! z {
             ($n:expr) => {
@@ -464,9 +487,15 @@ impl Engine {
         let gate = z!(768);
         let down = z!(512);
         // Both GEMMs read complete activation tiles and mask their stores.
-        let ma = self.alloc(768 * c.next_multiple_of(16), None)?;
+        let ma = self.alloc(
+            if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
+            None,
+        )?;
         let ms = self.zeros(24 * c.next_multiple_of(16))?;
-        let a = self.alloc(768 * c.next_multiple_of(16), None)?;
+        let a = self.alloc(
+            if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
+            None,
+        )?;
         let s = self.zeros(24 * c.next_multiple_of(16))?;
         let mut table = vec![0f32; context * 64];
         for pos in 0..context {
@@ -550,7 +579,7 @@ impl Engine {
             4,
             &[embedding, embedding_scale, a, s, 16, logits, meta, 32768],
         )?;
-        op!("greedy", 128, logits, self.result);
+        op!("greedy", 128, logits, self.result, meta);
         Ok(())
     }
     pub fn step(&mut self, id: usize, sample: bool) -> Result<usize> {
@@ -559,15 +588,39 @@ impl Engine {
         Ok(out[0] as usize)
     }
     pub fn batch(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<Vec<i32>> {
-        let mut meta = Vec::with_capacity(rows.len() * 4);
+        self.run_steps(rows, sample, 1)
+    }
+    // Fixed-workload decoding only. The caller deliberately continues past EOS.
+    pub fn decode_chunk(
+        &mut self,
+        rows: &[(usize, usize, usize)],
+        steps: usize,
+    ) -> Result<Vec<i32>> {
+        if !(1..=64).contains(&steps) {
+            return Err("Expected 1..64 decode steps".into());
+        }
+        self.run_steps(rows, true, steps)
+    }
+    fn run_steps(
+        &mut self,
+        rows: &[(usize, usize, usize)],
+        sample: bool,
+        steps: usize,
+    ) -> Result<Vec<i32>> {
+        let mut meta = Vec::with_capacity(rows.len() * 5);
         let mut seen = [false; 256];
         for &(slot, pos, id) in rows {
-            if slot >= self.capacity || pos >= self.context_len || id >= 32768 || seen[slot] {
+            if slot >= self.capacity
+                || pos.saturating_add(steps) > self.context_len
+                || id >= 32768
+                || seen[slot]
+            {
                 return Err("Invalid or duplicate CUDA row".into());
             }
             seen[slot] = true;
             meta.extend([id as i32, pos as i32, slot as i32, rows.len() as i32]);
         }
+        meta.resize(rows.len() * 5, 0);
         if rows.is_empty() {
             return Ok(vec![]);
         }
@@ -663,7 +716,16 @@ impl Engine {
             } else {
                 dispatch(ptr::null_mut())?;
             }
-            let mut out = vec![0i32; rows.len()];
+            // The default stream orders replays without a host round trip.
+            for _ in 1..steps {
+                let (cached_width, graph) = self.graphs[mode];
+                if cached_width == rows.len() {
+                    check((self.driver.replay)(graph, ptr::null_mut()), "chunk replay")?;
+                } else {
+                    dispatch(ptr::null_mut())?;
+                }
+            }
+            let mut out = vec![0i32; rows.len() * steps];
             if sample {
                 check(
                     (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),

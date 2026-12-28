@@ -1,5 +1,11 @@
 # Falcon H1 Tiny 90M
 
+Run `make build` for a release build or `make benchmark` to build, fetch
+the model if missing and benchmark Turbo. Use `make download-model` for
+the weights alone (requires wget). `make clean` keeps the model.
+Override the benchmark options with e.g.
+`make benchmark BENCH_ARGS="--turbo --batch-size 64 --context-length 8192"`.
+
 Place the Q8_0 GGUF in `model/`. Build from the repository root.
 CUDA requires the NVIDIA driver and clang++ with NVPTX support on PATH.
 The current kernels target SM 7.5 or newer. CPU inference needs neither.
@@ -75,3 +81,32 @@ FALCON_BENCH_ARGS="--turbo" TRACE=/tmp/i8.trace cargo test --release state_preci
 ```
 
 Only the internal precision test uses these environment variables.
+
+## Experimental FP16 projections
+
+Compare `--turbo --benchmark` with `--turbo --benchmark --cuda-fp16`
+on SM 8.0+. The latter expands the same Q8_0 weights once during loading,
+stores projection inputs in FP16 and accumulates in FP32. Turbo retains
+INT8 Mamba state and FP16 KV in both runs. Loading is outside the timer.
+
+| Slots | INT8 tokens/s | FP16 tokens/s |
+|---|---:|---:|
+| 256 | 32055, 31759 | 24806, 25070 |
+| 64 | 19872 | 18625 |
+
+256-slot order was INT8, FP16, FP16, INT8. All runs used 2048 capacity.
+The FP16 HTTP test matched isolated outputs for 68 concurrent requests.
+This checks batching consistency, not quality against a full-precision model.
+
+## GPU feedback between decode steps
+
+`target/release/falconrs --turbo --benchmark --sync-every 8` uploads the
+fixed batch once per chunk. Greedy updates token IDs and positions on GPU.
+The host queues one launch per step and reads the whole chunk once.
+N ranges from 1 (default) to 64. Timing percentiles describe chunks,
+including a shorter final chunk if needed. HTTP still advances every token.
+
+On the RTX 4060 Ti, two passes at 256 slots averaged 32074, 32003 and
+32125 aggregate tokens/s for N=1, 8 and 64 respectively. All 16384 token
+IDs matched the pre-change trace, including a separate N=7 tail test.
+At one slot, N=1 and 64 averaged 218.8 and 223.5 tokens/s.

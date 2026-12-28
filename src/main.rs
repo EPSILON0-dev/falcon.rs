@@ -141,16 +141,24 @@ fn benchmark(
         let mut trace = vec![];
         let start = Instant::now();
         // Force a fixed number of steps even if a sequence emits EOS.
-        for pos in len..len + 64 {
+        let interval = args.sync_every.unwrap_or(1) as usize;
+        for pos in (len..len + 64).step_by(interval) {
+            let steps = interval.min(len + 64 - pos);
             for (slot, p, id) in &mut rows {
                 *p = pos;
                 *id = next[*slot] as usize;
-                stops += usize::from(matches!(*id, 11 | 16 | 228));
             }
             let t = Instant::now();
-            next = engine.batch(&rows, true)?;
+            let chunk = engine.decode_chunk(&rows, steps)?;
             samples.push(t.elapsed());
-            trace.extend_from_slice(&next);
+            let split = chunk.len() - width;
+            stops += next
+                .iter()
+                .chain(&chunk[..split])
+                .filter(|&&id| matches!(id, 11 | 16 | 228))
+                .count();
+            next.copy_from_slice(&chunk[split..]);
+            trace.extend_from_slice(&chunk);
         }
         let seconds = start.elapsed().as_secs_f64();
         samples.sort();
@@ -158,12 +166,12 @@ fn benchmark(
             fs::write(path, format!("{trace:?}"))?;
         }
         println!(
-            "streams={width} prompt={len} first={first:.3}s generated={} seconds={seconds:.3} per_stream={:.2} total={:.2} p50={:?} p95={:?} eos={stops}",
+            "streams={width} prompt={len} first={first:.3}s generated={} seconds={seconds:.3} per_stream={:.2} total={:.2} sync_every={interval} chunk_p50={:?} chunk_p95={:?} eos={stops}",
             64 * width,
             64. / seconds,
             (64 * width) as f64 / seconds,
-            samples[31],
-            samples[60]
+            samples[(samples.len() - 1) / 2],
+            samples[(samples.len() * 95).div_ceil(100) - 1]
         );
     }
     Ok(())
