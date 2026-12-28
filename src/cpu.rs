@@ -48,9 +48,51 @@ fn rope(x: &mut [f32], pos: usize) {
     }
 }
 
+use crate::cli::Format;
+use half::f16;
+
+enum CacheRow {
+    Full(Vec<f32>),
+    Half(Vec<f16>),
+    Int8(Vec<([i8; 64], f16)>),
+}
+impl CacheRow {
+    fn pack(x: Vec<f32>, format: Option<Format>) -> Self {
+        match format {
+            None => Self::Full(x),
+            Some(Format::Fp16) => Self::Half(x.into_iter().map(f16::from_f32).collect()),
+            Some(Format::Int8) => Self::Int8(
+                x.as_chunks::<64>()
+                    .0
+                    .iter()
+                    .map(|head| {
+                        let scale = head.iter().fold(0f32, |a, b| a.max(b.abs())) / 127.;
+                        let denom = if scale == 0. { 1. } else { scale };
+                        (
+                            head.map(|v| (v / denom).round() as i8),
+                            f16::from_f32(scale),
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+    fn get(&self, i: usize) -> f32 {
+        match self {
+            Self::Full(x) => x[i],
+            Self::Half(x) => x[i].to_f32(),
+            Self::Int8(x) => {
+                let (q, d) = &x[i / 64];
+                q[i % 64] as f32 * d.to_f32()
+            }
+        }
+    }
+}
+
 struct Layer<'a> {
     weights: std::collections::HashMap<&'a str, &'a Tensor>,
-    kv: Vec<(Vec<f32>, Vec<f32>)>,
+    kv: Vec<(CacheRow, CacheRow)>,
+    format: Option<Format>,
     history: Vec<[f32; 4]>,
     state: Vec<[f32; 64]>,
 }
@@ -61,14 +103,24 @@ impl Layer<'_> {
         let mut k = linear(w["attn_k.weight"], x);
         rope(&mut q, self.kv.len());
         rope(&mut k, self.kv.len());
-        self.kv.push((k, linear(w["attn_v.weight"], x)));
+        self.kv.push((
+            CacheRow::pack(k, self.format),
+            CacheRow::pack(linear(w["attn_v.weight"], x), self.format),
+        ));
         let mut y = vec![0.; 512];
         for (h, query) in q.as_chunks::<64>().0.iter().enumerate() {
             let offset = h / 4 * 64;
             let mut scores: Vec<_> = self
                 .kv
                 .iter()
-                .map(|(k, _)| dot(query, &k[offset..offset + 64]) / 8.)
+                .map(|(k, _)| {
+                    query
+                        .iter()
+                        .enumerate()
+                        .map(|(i, q)| q * k.get(offset + i))
+                        .sum::<f32>()
+                        / 8.
+                })
                 .collect();
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             for s in &mut scores {
@@ -77,7 +129,7 @@ impl Layer<'_> {
             let total: f32 = scores.iter().sum();
             for ((_, v), score) in self.kv.iter().zip(scores) {
                 for j in 0..64 {
-                    y[64 * h + j] += score / total * v[offset + j];
+                    y[64 * h + j] += score / total * v.get(offset + j);
                 }
             }
         }
@@ -142,7 +194,11 @@ pub struct Engine<'a> {
     output_norm: &'a Tensor,
 }
 impl<'a> Engine<'a> {
+    #[cfg(test)]
     pub fn new(w: &'a Weights) -> Self {
+        Self::with_format(w, None)
+    }
+    pub fn with_format(w: &'a Weights, format: Option<Format>) -> Self {
         let layers = (0..24)
             .map(|i| {
                 let prefix = format!("blk.{i}.");
@@ -152,6 +208,7 @@ impl<'a> Engine<'a> {
                         .filter_map(|(name, t)| name.strip_prefix(&prefix).map(|key| (key, t)))
                         .collect(),
                     kv: vec![],
+                    format,
                     history: vec![[0.; 4]; 896],
                     state: vec![[0.; 64]; 768],
                 }
@@ -201,4 +258,15 @@ mod tests {
         x[32..].fill(-254.);
         assert_eq!(linear(&w, &x), [32. * (-64. * 127. - 127. * 0.25 * 254.)]);
     }
+}
+
+#[test]
+fn int8_heads_have_independent_scales() {
+    let mut x = vec![0.; 128];
+    x[64] = -127.;
+    x[127] = 63.;
+    let packed = CacheRow::pack(x, Some(Format::Int8));
+    assert_eq!(packed.get(0), 0.);
+    assert_eq!(packed.get(64), -127.);
+    assert_eq!(packed.get(127), 63.);
 }

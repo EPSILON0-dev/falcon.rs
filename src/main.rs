@@ -1,3 +1,5 @@
+mod cli;
+use clap::Parser;
 use std::{
     env,
     error::Error,
@@ -37,28 +39,20 @@ fn model_path() -> io::Result<PathBuf> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args().skip(1).peekable();
-    let serve = args.next_if(|a| a == "--server").is_some();
-    let cpu = args.next_if(|arg| arg == "--cpu").is_some();
-    let cpu = cpu || {
-        let missing = !opencl::has_platform();
-        if missing {
-            eprintln!("No OpenCL platform detected. Using Rust CPU inference.");
-        }
-        missing
-    };
-    let prompt = args.collect::<Vec<_>>().join(" ");
+    let args = cli::Args::parse();
+    let target = args.select()?;
+    if args.device_list {
+        return Ok(());
+    }
+    let port = args.server.then(|| args.port()).transpose()?;
+    let context = args.context_length as usize;
+    let prompt = args.prompt.join(" ");
     let path = model_path()?;
     eprintln!("Loading {}", path.display());
     let model = gguf::load(&fs::read(path)?)?;
     let tokenizer = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    if serve {
-        let port = if prompt.is_empty() {
-            8080
-        } else {
-            prompt.parse()?
-        };
-        return server::run(&model, &tokenizer, cpu, port);
+    if let Some(port) = port {
+        return server::run(&model, &tokenizer, target, &args, port);
     }
     let prompt = if prompt.is_empty() {
         "What is the capital of France?"
@@ -66,22 +60,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         &prompt
     };
     let tokens = tokenizer.chat(prompt);
-    if tokens.len() >= CONTEXT {
+    if tokens.len() >= context {
         return Err("Prompt too long".into());
     }
-    let mut step: Box<dyn FnMut(usize, bool) -> ocl::Result<usize> + '_> = if cpu {
-        let mut engine = cpu::Engine::new(&model.weights);
-        Box::new(move |id, sample| Ok(engine.step(id, sample)))
-    } else {
-        let mut engine = opencl::Engine::new(&model.weights)?;
-        Box::new(move |id, sample| engine.step(id, sample))
-    };
+    let mut step: Box<dyn FnMut(usize, bool) -> ocl::Result<usize> + '_> =
+        if let Some(device) = target {
+            let mut engine = opencl::Engine::from_args(&model.weights, 1, device, &args)?;
+            Box::new(move |id, sample| engine.step(id, sample))
+        } else {
+            let mut engine = cpu::Engine::with_format(&model.weights, args.kv_cache_format);
+            Box::new(move |id, sample| Ok(engine.step(id, sample)))
+        };
     for &id in &tokens[..tokens.len() - 1] {
         step(id, false)?;
     }
     let mut id = *tokens.last().unwrap();
     let mut out = io::stdout().lock();
-    for _ in 0..CONTEXT - tokens.len() {
+    for _ in 0..context - tokens.len() {
         id = step(id, true)?;
         if matches!(id, 11 | 16 | 228) {
             break;
@@ -153,8 +148,15 @@ fn stress_decode() -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
     let model = gguf::load(&fs::read(model_path()?)?)?;
     let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    let mut engine = opencl::Engine::with_capacity(&model.weights, BATCH)?;
-    for width in [1, 8, 32, BATCH] {
+    let options = env::var("FALCON_BENCH_ARGS").unwrap_or_default();
+    let args = cli::Args::try_parse_from(
+        ["falconrs", "--runtime", "cl"]
+            .into_iter()
+            .chain(options.split_whitespace()),
+    )?;
+    let target = args.select()?.ok_or("Select an OpenCL device")?;
+    for width in [args.batch_size as usize] {
+        let mut engine = opencl::Engine::from_args(&model.weights, width, target, &args)?;
         let prompts: Vec<_> = (0..width)
             .map(|i| tok.chat(&format!("Write a long story about planet {}.", 100 + i)))
             .collect();
@@ -175,6 +177,7 @@ fn stress_decode() -> Result<(), Box<dyn Error>> {
         let first = start.elapsed().as_secs_f64();
         let mut samples = vec![];
         let mut stops = 0;
+        let mut trace = vec![];
         let start = Instant::now();
         // Force a fixed number of steps even if a sequence emits EOS.
         for pos in len..len + 64 {
@@ -186,9 +189,13 @@ fn stress_decode() -> Result<(), Box<dyn Error>> {
             let t = Instant::now();
             next = engine.batch(&rows, true)?;
             samples.push(t.elapsed());
+            trace.extend_from_slice(&next);
         }
         let seconds = start.elapsed().as_secs_f64();
         samples.sort();
+        if let Some(path) = env::var_os("TRACE") {
+            fs::write(path, format!("{trace:?}"))?;
+        }
         println!(
             "streams={width} prompt={len} first={first:.3}s generated={} seconds={seconds:.3} per_stream={:.2} total={:.2} p50={:?} p95={:?} eos={stops}",
             64 * width,

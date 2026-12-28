@@ -1,5 +1,6 @@
 use crate::{
-    BATCH, CONTEXT,
+    BATCH,
+    cli::{Args, Format},
     gguf::{Tensor, Weights},
 };
 use ocl::{Buffer, Device, Kernel, Platform, ProQue, Result, flags};
@@ -12,6 +13,7 @@ pub struct Engine {
     kernels: Vec<(Kernel, usize, usize)>,
     prefill_end: usize,
     pos: usize,
+    context: usize,
     capacity: usize,
     cpu: bool,
 }
@@ -79,28 +81,58 @@ fn matrix(
     ))
 }
 
+pub type Target = (Platform, Device);
+
+pub fn devices() -> Vec<Target> {
+    let mut devices = vec![];
+    for id in ocl::core::get_platform_ids().unwrap_or_default() {
+        let p = Platform::new(id);
+        let gpus = Device::list(p, Some(flags::DEVICE_TYPE_GPU)).unwrap_or_default();
+        for d in Device::list(p, Some(flags::DEVICE_TYPE_ALL)).unwrap_or_default() {
+            devices.push((!gpus.contains(&d), (p, d)));
+        }
+    }
+    devices.sort_by_key(|x| x.0);
+    devices.into_iter().map(|x| x.1).collect()
+}
+
 impl Engine {
+    pub fn from_args(w: &Weights, capacity: usize, target: Target, args: &Args) -> Result<Self> {
+        Self::configured(
+            w,
+            capacity,
+            std::env::var_os("FALCON_SINGLE_KERNEL").is_some(),
+            target,
+            args.context_length as usize,
+            args.kv_cache_format == Some(Format::Int8),
+        )
+    }
+    #[cfg(test)]
     pub fn new(w: &Weights) -> Result<Self> {
         Self::with_capacity(w, 1)
     }
+    #[cfg(test)]
     pub fn with_capacity(w: &Weights, capacity: usize) -> Result<Self> {
+        Self::configured(
+            w,
+            capacity,
+            std::env::var_os("FALCON_SINGLE_KERNEL").is_some(),
+            *devices().first().ok_or("No OpenCL device")?,
+            crate::CONTEXT,
+            false,
+        )
+    }
+    fn configured(
+        w: &Weights,
+        capacity: usize,
+        single: bool,
+        (platform, device): Target,
+        context: usize,
+        int8: bool,
+    ) -> Result<Self> {
         assert!((1..=BATCH).contains(&capacity));
-        let platforms = ocl::core::get_platform_ids().map_err(|_| {
-            ocl::Error::from("No OpenCL platform. Install an OpenCL driver or use --cpu.")
-        })?;
-        let (platform, device) = [flags::DEVICE_TYPE_GPU, flags::DEVICE_TYPE_ALL]
-            .into_iter()
-            .find_map(|kind| {
-                platforms.iter().find_map(|&id| {
-                    let p = Platform::new(id);
-                    Device::list(p, Some(kind))
-                        .ok()?
-                        .into_iter()
-                        .next()
-                        .map(|d| (p, d))
-                })
-            })
-            .ok_or("No OpenCL device available. Use --cpu.")?;
+        // Two heads, each 64 half words or 64 bytes plus one half scale.
+        let kv_words = context * if int8 { 66 } else { 128 };
         let cpu = Device::list(platform, Some(flags::DEVICE_TYPE_CPU))?.contains(&device);
         eprintln!("OpenCL: {}", device.name()?);
         #[cfg(target_arch = "x86_64")]
@@ -117,9 +149,14 @@ impl Engine {
                 .device(device)
                 .dims(1)
                 .src(format!(
-                    "#define CONTEXT {CONTEXT}\n#define VNNI {}\n{}",
+                    "#define CONTEXT {context}\n#define KV_INT8 {}\n#define VNNI {}\n{}",
+                    int8 as u8,
                     vnni as u8,
-                    include_str!("../kernels/falcon.cl")
+                    concat!(
+                        include_str!("../kernels/falcon.cl"),
+                        "\n",
+                        include_str!("../kernels/token.cl")
+                    )
                 ))
                 .build()
         };
@@ -143,7 +180,7 @@ impl Engine {
             }
             p.buffer_builder().len(n).copy_host_slice(&t.floats).build()
         };
-        let meta = p.buffer_builder::<i32>().len(capacity * 4).build()?;
+        let meta = p.buffer_builder::<i32>().len(capacity * 4 + 1).build()?;
         let result = p.buffer_builder::<i32>().len(capacity).build()?;
 
         let mut kernels = vec![];
@@ -162,7 +199,7 @@ impl Engine {
         let q = zeros(if vnni { 2456 } else { 512 })?;
         let k = zeros(128)?;
         let v = zeros(128)?;
-        let scores = zeros(CONTEXT * if vnni { 2 } else { 8 })?;
+        let scores = zeros(context * if vnni { 4 } else { 8 })?;
         let att = zeros(512)?;
         let att_out = zeros(512)?;
         let input = zeros(1688)?;
@@ -184,8 +221,8 @@ impl Engine {
             .len(48 * padded)
             .fill_val(0.)
             .build()?;
-        let mut table = vec![0f32; CONTEXT * 64];
-        for pos in 0..CONTEXT {
+        let mut table = vec![0f32; context * 64];
+        for pos in 0..context {
             for i in 0..32 {
                 let (sin, cos) = (pos as f32 * 1e11f32.powf(-(i as f32) / 32.)).sin_cos();
                 table[pos * 64 + i] = cos;
@@ -208,6 +245,133 @@ impl Engine {
             .fill_val(0.)
             .build()?;
         let embedding = matrix(&p, &w["token_embd.weight"], 32768, 512, vnni)?;
+        if single {
+            if !vnni {
+                return Err("Single-kernel mode requires PoCL with AVX-512 VNNI".into());
+            }
+            // The one-launch path stores layers consecutively, allowing a single
+            // kernel to address them without any device-side pointer tables.
+            let mut kernel = p.kernel_builder("token_step");
+            kernel
+                .arg(&meta)
+                .arg(&result)
+                .arg(capacity as i32)
+                .arg(0i32)
+                .arg(24i32)
+                .arg(&embedding.0)
+                .arg(&embedding.1)
+                .arg(&rope)
+                .arg(&x)
+                .arg(&q)
+                .arg(&conv)
+                .arg(&scores)
+                .arg(&att_out)
+                .arg(&m_out)
+                .arg(&up)
+                .arg(&down)
+                .arg(zeros(32768)?)
+                .arg(&a)
+                .arg(&s)
+                .arg(&att_x)
+                .arg(&att_s);
+            let half = |n: usize| p.buffer_builder::<u16>().len(24 * n * capacity).build();
+            kernel
+                .arg(half(kv_words)?)
+                .arg(half(kv_words)?)
+                .arg(half(768 * 64)?)
+                .arg(zeros(24 * 896 * 4)?);
+            for (names, rows, cols) in [
+                (
+                    &[
+                        "attn_q.weight",
+                        "attn_k.weight",
+                        "attn_v.weight",
+                        "ssm_in.weight",
+                    ][..],
+                    2456usize,
+                    512,
+                ),
+                (&["attn_output.weight"], 512, 512),
+                (&["ssm_out.weight"], 512, 768),
+                (&["ffn_up.weight", "ffn_gate.weight"], 1536, 512),
+                (&["ffn_down.weight"], 512, 768),
+            ] {
+                let mut tensor = Tensor::default();
+                let padded = rows.next_multiple_of(16);
+                for i in 0..24 {
+                    for name in names {
+                        tensor
+                            .blocks
+                            .extend_from_slice(&w[&format!("blk.{i}.{name}")].blocks);
+                    }
+                    if tensor.blocks.len() != (i * padded + rows) * cols / 32 {
+                        return Err("Invalid layer projection".into());
+                    }
+                    tensor
+                        .blocks
+                        .resize((i + 1) * padded * cols / 32, ([0; 32], 0.));
+                }
+                let (data, scale) = matrix(&p, &tensor, padded * 24, cols, true)?;
+                kernel.arg(data).arg(scale);
+            }
+            for (name, n) in [
+                ("attn_norm.weight", 512),
+                ("ffn_norm", 512),
+                ("output_norm.weight", 512),
+                ("ssm_conv1d.weight", 3584),
+                ("ssm_conv1d.bias", 896),
+                ("ssm_dt.bias", 24),
+                ("ssm_a", 24),
+                ("ssm_d", 24),
+            ] {
+                if name == "output_norm.weight" {
+                    kernel.arg(floats(&w[name], n)?);
+                    continue;
+                }
+                let mut values = vec![0f32; n * 24];
+                for i in 0..24 {
+                    let src = &w[&format!("blk.{i}.{name}")].floats;
+                    if src.len() != n {
+                        return Err("Invalid layer vector".into());
+                    }
+                    for (j, &v) in src.iter().enumerate() {
+                        values[i * n
+                            + if name == "ssm_conv1d.weight" {
+                                (j % 4) * 896 + j / 4
+                            } else {
+                                j
+                            }] = v;
+                    }
+                }
+                kernel.arg(
+                    p.buffer_builder()
+                        .len(values.len())
+                        .copy_host_slice(&values)
+                        .build()?,
+                );
+            }
+            eprintln!("Single OpenCL launch per token step");
+            let span = std::env::var("SPAN")
+                .unwrap_or("24".into())
+                .parse::<usize>()
+                .unwrap();
+            for start in (0..24).step_by(span) {
+                let k = kernel.build()?;
+                k.set_arg(3, start as i32)?;
+                k.set_arg(4, span as i32)?;
+                kernels.push((k, 1, 8));
+            }
+            return Ok(Self {
+                meta,
+                result,
+                prefill_end: kernels.len(),
+                kernels,
+                pos: 0,
+                context,
+                capacity,
+                cpu,
+            });
+        }
         run!("embed", 512, &meta, &embedding.0, &embedding.1, &x);
         for i in 0..24 {
             let weight = |name: &str| &w[&format!("blk.{i}.{name}")];
@@ -273,14 +437,8 @@ impl Engine {
                 project!("ssm_in.weight", 512, input);
             }
             let input = if vnni { &q } else { &input };
-            let keys = p
-                .buffer_builder::<u16>()
-                .len(CONTEXT * 128 * capacity)
-                .build()?;
-            let values = p
-                .buffer_builder::<u16>()
-                .len(CONTEXT * 128 * capacity)
-                .build()?;
+            let keys = p.buffer_builder::<u16>().len(kv_words * capacity).build()?;
+            let values = p.buffer_builder::<u16>().len(kv_words * capacity).build()?;
             if !vnni {
                 run!("rotary", 256, &rope, &meta, &q, &k, &v, &keys, &values);
                 run!("attention", 8, &meta, &q, &keys, &scores);
@@ -431,6 +589,7 @@ impl Engine {
             kernels,
             prefill_end,
             pos: 0,
+            context,
             capacity,
             cpu,
         })
@@ -445,10 +604,14 @@ impl Engine {
     // One token per active sequence. Scratch rows are compact, persistent
     // state is indexed by slot. Position zero starts a fresh sequence.
     pub fn batch(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<Vec<i32>> {
-        let mut meta = Vec::with_capacity(rows.len() * 4);
+        let mut meta = Vec::with_capacity(rows.len() * 4 + 1);
         let mut seen = 0u64;
         for &(slot, pos, id) in rows {
-            if slot >= self.capacity || pos >= CONTEXT || id >= 32768 || seen & (1 << slot) != 0 {
+            if slot >= self.capacity
+                || pos >= self.context
+                || id >= 32768
+                || seen & (1 << slot) != 0
+            {
                 return Err("Invalid or duplicate OpenCL row".into());
             }
             seen |= 1 << slot;
@@ -457,6 +620,8 @@ impl Engine {
         if rows.is_empty() {
             return Ok(vec![]);
         }
+        // token_step reads the sample flag after the last active row.
+        meta.push(i32::from(sample));
         self.meta.write(&meta[..]).enq()?;
         let end = if sample {
             self.kernels.len()
@@ -497,9 +662,52 @@ impl Engine {
 }
 
 // Avoid the binding's long retry loop on machines with only the ICD loader.
-pub fn has_platform() -> bool {
-    let mut count = 0;
-    // SAFETY: count-only query with a valid output pointer and no platform array.
-    let status = unsafe { ocl::core::ffi::clGetPlatformIDs(0, std::ptr::null_mut(), &mut count) };
-    status == 0 && count > 0
+#[test]
+#[ignore = "requires local GGUF and PoCL with AVX-512 VNNI"]
+fn token_step_matches_staged() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let model = crate::gguf::load(&std::fs::read(crate::model_path()?)?)?;
+    let tokenizer = crate::tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let prompts: Vec<_> = (0..BATCH)
+        .map(|i| tokenizer.chat(&format!("Write a long story about planet {}.", 100 + i)))
+        .collect();
+    let run = |single| -> Result<Vec<Vec<i32>>> {
+        let mut engine = Engine::configured(
+            &model.weights,
+            BATCH,
+            single,
+            *devices().first().ok_or("No device")?,
+            crate::CONTEXT,
+            false,
+        )?;
+        let mut trace = vec![];
+        let len = prompts[0].len();
+        let mut next = vec![0; BATCH];
+        for pos in 0..len + 64 {
+            let rows: Vec<_> = (0..BATCH)
+                .map(|slot| {
+                    let id = prompts[slot]
+                        .get(pos)
+                        .copied()
+                        .unwrap_or(next[slot] as usize);
+                    (slot, pos, id)
+                })
+                .collect();
+            let sample = pos + 1 >= len;
+            next = engine.batch(&rows, sample)?;
+            if sample {
+                trace.push(next.clone());
+            }
+        }
+        // Reorder persistent slots and start fresh sequences in a partial tile.
+        let rows: Vec<_> = (0..13)
+            .map(|i| (63 - i, if i % 2 == 0 { 0 } else { len + 64 }, 500 + i))
+            .collect();
+        trace.push(engine.batch(&rows, true)?);
+        Ok(trace)
+    };
+    let expected = run(false)?;
+    for (step, actual) in run(true)?.iter().enumerate() {
+        assert_eq!(actual, &expected[step], "decode step {step}");
+    }
+    Ok(())
 }

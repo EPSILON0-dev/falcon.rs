@@ -1,4 +1,4 @@
-use crate::{BATCH, CONTEXT, MAX_NEW, cpu, gguf::Model, opencl, tokenizer::Tokenizer};
+use crate::{MAX_NEW, cli::Args, cpu, gguf::Model, opencl, tokenizer::Tokenizer};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, OriginalUri, State},
@@ -55,6 +55,7 @@ async fn submit(
 }
 
 fn prompt(
+    context: usize,
     body: &Value,
     chat: bool,
     tok: &Tokenizer,
@@ -83,10 +84,10 @@ fn prompt(
             &mut ids,
         );
     }
-    if ids.is_empty() || ids.len() >= CONTEXT {
+    if ids.is_empty() || ids.len() >= context {
         return Err("Prompt must be nonempty and leave room for generation");
     }
-    let available = CONTEXT - ids.len();
+    let available = context - ids.len();
     let limit = match body
         .get("max_completion_tokens")
         .or(body.get("max_tokens"))
@@ -127,11 +128,11 @@ struct Sequence<'a> {
 }
 
 impl<'a> Sequence<'a> {
-    fn start(job: Job, model: &'a Model, tok: &Tokenizer, cpu: bool) -> Option<Self> {
+    fn start(job: Job, model: &'a Model, tok: &Tokenizer, cpu: bool, args: &Args) -> Option<Self> {
         let Job { path, body, reply } = job;
         let chat = path == "/v1/chat/completions";
         let native = path == "/completion";
-        let (ids, limit, stream) = match prompt(&body, chat, tok) {
+        let (ids, limit, stream) = match prompt(args.context_length as usize, &body, chat, tok) {
             Ok(opts) => opts,
             Err(msg) => {
                 let _ = reply.send(error(StatusCode::BAD_REQUEST, msg));
@@ -153,7 +154,7 @@ impl<'a> Sequence<'a> {
             pos: 0,
             limit,
             generated: 0,
-            cpu: cpu.then(|| cpu::Engine::new(&model.weights)),
+            cpu: cpu.then(|| cpu::Engine::with_format(&model.weights, args.kv_cache_format)),
             chat,
             native,
             request_id,
@@ -278,12 +279,19 @@ impl<'a> Sequence<'a> {
         true
     }
 }
-pub fn run(model: &Model, tok: &Tokenizer, cpu: bool, port: u16) -> Result<(), Box<dyn Error>> {
-    let mut cl = if cpu {
-        None
-    } else {
-        Some(opencl::Engine::with_capacity(&model.weights, BATCH)?)
-    };
+pub fn run(
+    model: &Model,
+    tok: &Tokenizer,
+    target: Option<opencl::Target>,
+    args: &Args,
+    port: u16,
+) -> Result<(), Box<dyn Error>> {
+    let batch = args.batch_size as usize;
+    let context = args.context_length;
+    let cpu = target.is_none();
+    let mut cl = target
+        .map(|d| opencl::Engine::from_args(&model.weights, batch, d, args))
+        .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let (tx, mut rx) = mpsc::channel::<Job>(128);
     let app=Router::new()
@@ -293,14 +301,17 @@ pub fn run(model: &Model, tok: &Tokenizer, cpu: bool, port: u16) -> Result<(), B
         .route("/v1/completions",post(submit))
         .route("/v1/chat/completions",post(submit))
         .layer(DefaultBodyLimit::max(256*1024)).with_state(tx);
-    let listener = runtime.block_on(tokio::net::TcpListener::bind(("127.0.0.1", port)))?;
+    let listener = runtime.block_on(tokio::net::TcpListener::bind((
+        args.server_ip.as_str(),
+        port,
+    )))?;
     eprintln!(
-        "Listening on http://{} ({BATCH} slots, {CONTEXT} tokens each)",
+        "Listening on http://{} ({batch} slots, {context} tokens each)",
         listener.local_addr()?
     );
     let server = runtime.spawn(async move { axum::serve(listener, app).await });
 
-    let mut slots: Vec<Option<Sequence>> = (0..BATCH).map(|_| None).collect();
+    let mut slots: Vec<Option<Sequence>> = (0..batch).map(|_| None).collect();
     loop {
         for slot in &mut slots {
             if slot.as_ref().is_some_and(Sequence::cancelled) {
@@ -311,18 +322,18 @@ pub fn run(model: &Model, tok: &Tokenizer, cpu: bool, port: u16) -> Result<(), B
             let Some(job) = rx.blocking_recv() else {
                 break;
             };
-            slots[0] = Sequence::start(job, model, tok, cpu);
+            slots[0] = Sequence::start(job, model, tok, cpu, args);
         }
         for slot in slots.iter_mut().filter(|s| s.is_none()) {
             let Ok(job) = rx.try_recv() else {
                 break;
             };
             if !job.reply.is_closed() {
-                *slot = Sequence::start(job, model, tok, cpu);
+                *slot = Sequence::start(job, model, tok, cpu, args);
             }
         }
         // Prefill and generation share a forward pass, one token per slot.
-        let mut rows = Vec::with_capacity(BATCH);
+        let mut rows = Vec::with_capacity(batch);
         let mut sample = false;
         for (i, slot) in slots.iter().enumerate() {
             if let Some(seq) = slot {
@@ -361,11 +372,34 @@ pub fn run(model: &Model, tok: &Tokenizer, cpu: bool, port: u16) -> Result<(), B
 #[test]
 #[ignore = "requires local GGUF"]
 fn context_budget() {
+    use crate::CONTEXT;
     let model = crate::gguf::load(&std::fs::read(crate::model_path().unwrap()).unwrap()).unwrap();
     let tok = Tokenizer::new(&model.tokens, &model.merges);
     let text = " a".repeat(CONTEXT - 1);
-    let (ids, limit, _) = prompt(&json!({"prompt":text,"n_predict":-1}), false, &tok).unwrap();
+    let (ids, limit, _) = prompt(
+        crate::CONTEXT,
+        &json!({"prompt":text,"n_predict":-1}),
+        false,
+        &tok,
+    )
+    .unwrap();
     assert_eq!((ids.len(), limit), (CONTEXT - 1, 1));
-    assert!(prompt(&json!({"prompt":text,"max_tokens":2}), false, &tok).is_err());
-    assert!(prompt(&json!({"prompt":" a".repeat(CONTEXT)}), false, &tok).is_err());
+    assert!(
+        prompt(
+            crate::CONTEXT,
+            &json!({"prompt":text,"max_tokens":2}),
+            false,
+            &tok
+        )
+        .is_err()
+    );
+    assert!(
+        prompt(
+            crate::CONTEXT,
+            &json!({"prompt":" a".repeat(CONTEXT)}),
+            false,
+            &tok
+        )
+        .is_err()
+    );
 }
