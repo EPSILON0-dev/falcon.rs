@@ -1,7 +1,6 @@
 mod cli;
 use clap::Parser;
 use std::{
-    env,
     error::Error,
     fs,
     io::{self, Write},
@@ -51,6 +50,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     eprintln!("Loading {}", path.display());
     let model = gguf::load(&fs::read(path)?)?;
     let tokenizer = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    if args.benchmark {
+        return benchmark(
+            &model,
+            &tokenizer,
+            &args,
+            target.ok_or("Benchmark requires CUDA")?,
+            args.trace.as_deref(),
+        );
+    }
     if let Some(port) = port {
         return server::run(&model, &tokenizer, target, &args, port);
     }
@@ -63,9 +71,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if tokens.len() >= context {
         return Err("Prompt too long".into());
     }
-    let mut step: Box<dyn FnMut(usize, bool) -> ocl::Result<usize> + '_> =
+    let mut step: Box<dyn FnMut(usize, bool) -> Result<usize, String> + '_> =
         if let Some(device) = target {
-            let mut engine = opencl::Engine::from_args(&model.weights, 1, device, &args)?;
+            let mut engine = cuda::Engine::from_args(&model.weights, 1, device, &args)?;
             Box::new(move |id, sample| engine.step(id, sample))
         } else {
             let mut engine = cpu::Engine::with_format(&model.weights, args.kv_cache_format);
@@ -88,75 +96,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 mod cpu;
+mod cuda;
 mod gguf;
-mod opencl;
 mod server;
 mod tokenizer;
 
-#[test]
-#[ignore = "requires local Falcon H1 Tiny GGUF and an OpenCL device"]
-fn opencl_matches_cpu_prefix() -> Result<(), Box<dyn Error>> {
-    let model = gguf::load(&fs::read(model_path()?)?)?;
-    let tokenizer = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    let mut prompt = tokenizer.chat("What is the capital of France?");
-    let mut id = prompt.pop().unwrap();
-    let mut cpu = cpu::Engine::new(&model.weights);
-    let mut cl = opencl::Engine::new(&model.weights)?;
-    for token in prompt {
-        cpu.step(token, false);
-        cl.step(token, false)?;
-    }
-    for i in 0..8 {
-        let expected = cpu.step(id, true);
-        id = cl.step(id, true)?;
-        assert_eq!(id, expected, "generated token {i}");
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod cuda_tests;
 
-#[test]
-#[ignore = "requires local GGUF and an OpenCL device with enough memory for 64 slots"]
-fn full_batch_and_slot_reuse() -> Result<(), Box<dyn Error>> {
-    let model = gguf::load(&fs::read(model_path()?)?)?;
-    let mut engine = opencl::Engine::with_capacity(&model.weights, BATCH)?;
-    let rows: Vec<_> = (0..BATCH).map(|i| (i, 0, 500 + i % 2)).collect();
-    let first = engine.batch(&rows, true)?;
-    assert_eq!(first.len(), 64);
-    for i in 0..BATCH {
-        assert_eq!(first[i], first[i % 2]);
-    }
-    let mixed = engine.batch(&[(63, 1, 700), (3, 0, 500), (1, 1, 700)], true)?;
-    assert_eq!(mixed[0], mixed[2]);
-    assert_eq!(mixed[1], first[0]);
-    // Compare every full-tile lane and each possible tail against isolated runs.
-    let mut expected = Vec::new();
-    for i in 0..7 {
-        expected.push(engine.batch(&[(0, 0, 800 + i)], true)?[0]);
-    }
-    let inputs: Vec<_> = (0..7).map(|i| (63 - i, 0, 800 + i)).collect();
-    for n in 4..=7 {
-        assert_eq!(engine.batch(&inputs[..n], true)?, expected[..n]);
-    }
-    assert!(engine.batch(&[(0, CONTEXT, 500)], false).is_err());
-    assert!(engine.batch(&[(0, 0, 500), (0, 0, 501)], false).is_err());
-    Ok(())
-}
-
-#[test]
-#[ignore = "OpenCL throughput benchmark, requires local GGUF"]
-fn stress_decode() -> Result<(), Box<dyn Error>> {
+fn benchmark(
+    model: &gguf::Model,
+    tok: &tokenizer::Tokenizer,
+    args: &cli::Args,
+    target: usize,
+    trace_path: Option<&std::path::Path>,
+) -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
-    let model = gguf::load(&fs::read(model_path()?)?)?;
-    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    let options = env::var("FALCON_BENCH_ARGS").unwrap_or_default();
-    let args = cli::Args::try_parse_from(
-        ["falconrs", "--runtime", "cl"]
-            .into_iter()
-            .chain(options.split_whitespace()),
-    )?;
-    let target = args.select()?.ok_or("Select an OpenCL device")?;
-    for width in [args.batch_size as usize] {
-        let mut engine = opencl::Engine::from_args(&model.weights, width, target, &args)?;
+    if args.context_length < 84 {
+        return Err("Benchmark requires at least 84 context tokens".into());
+    }
+    let width = args.batch_size as usize;
+    {
+        let mut engine = cuda::Engine::from_args(&model.weights, width, target, args)?;
         let prompts: Vec<_> = (0..width)
             .map(|i| tok.chat(&format!("Write a long story about planet {}.", 100 + i)))
             .collect();
@@ -193,7 +154,7 @@ fn stress_decode() -> Result<(), Box<dyn Error>> {
         }
         let seconds = start.elapsed().as_secs_f64();
         samples.sort();
-        if let Some(path) = env::var_os("TRACE") {
+        if let Some(path) = trace_path {
             fs::write(path, format!("{trace:?}"))?;
         }
         println!(

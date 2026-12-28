@@ -1,99 +1,77 @@
-# Falcon H1 Tiny CPU benchmark
+# Falcon H1 Tiny 90M
 
-The Ryzen 7 8845HS run used PoCL 7.2, eight CPU workers and one logical CPU per physical core. The CPU IDs below are specific to this machine. Check the selected OpenCL device and the VNNI startup message. The engine prefers a GPU when available. The --cpu flag selects the Rust reference engine and bypasses OpenCL.
-
-With a registered PoCL ICD and the Q8_0 GGUF in model/, run
-
-```sh
-export POCL_MAX_PTHREAD_COUNT=8
-taskset -c 0,2,4,6,8,10,12,14 cargo test --release --features context-2k stress_decode -- --ignored --nocapture
-taskset -c 0,2,4,6,8,10,12,14 cargo run --release --features context-2k -- --server
-```
-
-In another terminal run
+Place the Q8_0 GGUF in `model/`. Build from the repository root.
+CUDA requires the NVIDIA driver and clang++ with NVPTX support on PATH.
+The current kernels target SM 7.5 or newer. CPU inference needs neither.
 
 ```sh
-python tests/stress.py 8080 64 32
-python -B tests/batch.py 8080
-```
-
-The raw benchmark warms up each batch size and measures 64 decode steps after a 20-token prompt. It feeds back sampled tokens even after EOS for a fixed workload. The HTTP test measures 64 simultaneous requests, including prefill and transport. Neither test fills the 2,048-token context.
-
-On x86-64 PoCL CPUs with AVX-512 VNNI, the optimized path uses unsigned packed weights with signed activation correction, FP16 recurrent storage and FP32 state updates. Changes in rounding and reduction order can change generated text. Set FALCON_PORTABLE=1 to compare the portable OpenCL path with FP32 recurrent storage.
-
-## Single-launch experiment
-
-Set `FALCON_SINGLE_KERNEL=1` on a PoCL CPU with AVX-512 VNNI to run one OpenCL kernel per batch step. Each work item owns up to eight streams for all 24 layers. One full batch creates eight independent work items. Small batches can underutilize the CPU, so the staged path remains the default. Unset the variable to switch back.
-
-```sh
-export POCL_MAX_PTHREAD_COUNT=8
-export FALCON_SINGLE_KERNEL=1
-taskset -c 0,2,4,6,8,10,12,14 cargo test --release --features context-2k stress_decode -- --ignored --nocapture
-taskset -c 0,2,4,6,8,10,12,14 cargo run --release --features context-2k -- --server
-```
-
-The single-launch path allocates each KV array as one contiguous buffer spanning all layers. Each array needs 768 MiB at 2K or 3 GiB at 8K with 64 slots. The OpenCL device must allow individual allocations of that size.
-
-Run `cargo test --release --features context-2k token_step_matches_staged -- --ignored` to compare token IDs for both paths, including a partial batch with reused slots.
-
-For Rust profile-guided optimization, run `taskset -c 0,2,4,6,8,10,12,14 scripts/pgo.sh` with a matching LLVM version of `llvm-profdata`. This trains on the decode benchmark and prints the server binary path. PoCL compiles the OpenCL kernels separately at runtime.
-
-## Runtime selection
-
-Run `target/release/falconrs --help` for all options. Device indices are local
-to each runtime. With no runtime specified, Falcon prefers an OpenCL GPU,
-then another OpenCL device, then Rust CPU. An explicit CL request never
-falls back to Rust. CUDA is reserved for future support.
-
-```sh
+cargo build --release --locked
+target/release/falconrs --help
 target/release/falconrs --device-list
-target/release/falconrs --runtime cpu --kv-cache-format fp16 "Hello"
-RUSTICL_ENABLE=radeonsi target/release/falconrs --runtime cl --device 0 --server \
-  --server-ip 127.0.0.1 --server-port 8080 --context-length 2048 \
-  --batch-size 8 --kv-cache-format int8
+target/release/falconrs --runtime cpu "Hello"
+target/release/falconrs --turbo --benchmark
+target/release/falconrs --turbo --benchmark --batch-size 64 --context-length 8192 --trace ids.json
 ```
 
-Use the same Rusticl environment when listing devices if needed. Binding
-to 0.0.0.0 exposes the unauthenticated API on all IPv4 interfaces.
-Batch size sets the server slot limit (1–64); one-shot prompts use one slot.
-Context length (1–8192) includes input and output and overrides the build
-default. CPU keeps FP32 by default, CL uses FP16. INT8 stores each 64-element
-key (after rotation) and value with its own FP16 scale. Attention still
-computes in FP32. Token choices can change with cache format.
+With no runtime selected, the engine prefers CUDA and falls back to CPU.
+CUDA flags and the decode benchmark require CUDA. One-shot prompts use one slot.
+The server and benchmark default to 64 slots at 8192 tokens per slot
+(2048 with the context-2k build feature). Turbo defaults to 256 slots at
+2048 tokens. Both limits are independently adjustable and affect VRAM usage.
 
-## Comparing OpenCL devices and KV formats
-
-Use the device index reported by `--device-list` in the same environment.
-For example, to measure 64 streams on device 0 with INT8 KV:
+## HTTP
 
 ```sh
-FALCON_BENCH_ARGS="--device 0 --batch-size 64 --kv-cache-format int8" \
-  POCL_MAX_PTHREAD_COUNT=8 taskset -c 0,2,4,6,8,10,12,14 \
-  cargo test --release --features context-2k stress_decode -- --ignored --nocapture
+target/release/falconrs --turbo --server
 ```
 
-Repeat with `fp16` and with `--batch-size 1`. The test selects CL explicitly;
-check the printed device name. Set `TRACE` to an output path only if you
-want to save the generated token IDs. The reported first-token time includes
-the prompt pass but excludes model loading and the warm-up step.
+In a second terminal:
 
-### Ryzen 7 8845HS vs Radeon 780M baseline
+```sh
+python -B tests/batch.py 8080
+python tests/stress.py 8080 256 32
+```
 
-Two passes, second in reverse order. Staged kernels, 2K capacity, 20 prompt
-tokens and 64 decode steps per stream. Decode rates are aggregate tokens/s;
-TTFT is mean time to first token in milliseconds. Both used OpenCL.
+The server listens on localhost by default. Binding to 0.0.0.0 exposes
+the unauthenticated API on all IPv4 interfaces.
 
-| Device | KV | Streams | Pass 1 | Pass 2 | Mean TTFT |
-|---|---|---:|---:|---:|---:|
-| Ryzen, PoCL 7.2 VNNI | FP16 | 1 | 197.87 | 180.17 | 94 |
-| Ryzen, PoCL 7.2 VNNI | INT8 | 1 | 204.83 | 194.53 | 94 |
-| Radeon, Rusticl | FP16 | 1 | 19.71 | 21.42 | 790 |
-| Radeon, Rusticl | INT8 | 1 | 18.70 | 20.23 | 789 |
-| Ryzen, PoCL 7.2 VNNI | FP16 | 64 | 3622.14 | 3335.21 | 344 |
-| Ryzen, PoCL 7.2 VNNI | INT8 | 64 | 3918.00 | 3318.63 | 321 |
-| Radeon, Rusticl | FP16 | 64 | 107.36 | 109.05 | 8134 |
-| Radeon, Rusticl | INT8 | 64 | 108.31 | 108.92 | 7615 |
+## RTX 4060 Ti 16 GB results
 
-Clocks and temperature were not controlled. The CPU used eight workers.
-The Radeon used portable kernels; this compares implementations, not peak
-hardware performance. The short prompt does not exercise a full KV cache.
+Aggregate decode tokens/s for 256 streams, 2K capacity, FP16 KV cache.
+After warm-up, each stream processes a 20-token prompt followed by 64
+timed decode steps, feeding back greedy predictions even after EOS.
+The benchmark excludes model loading and prefill from decode throughput.
+It does not measure a full context. GPU clocks and temperature were uncontrolled.
+
+| CUDA options | Tokens/s |
+|---|---:|
+| --cuda-fast --cuda-graphs | 22612 |
+| --cuda-fast --cuda-graphs --cuda-i8 | 29907 |
+| --turbo | 31719, 31894, 31807 |
+| --turbo --cuda-async | 29044 |
+
+For the first two rows specify `--batch-size 256 --context-length 2048`.
+HTTP with 256 simultaneous requests of 32 tokens each measured 20705
+tokens/s including prefill and transport. Median first-token latency was 116 ms.
+
+Turbo enables fast normalization, INT8 recurrent state and parallel CUDA
+graphs. Graphs cache one prefill and one decode plan. New batch widths run
+sequentially until repeated. The parallel plan overlaps attention and Mamba.
+All 16384 token IDs matched sequential INT8 in the comparison run.
+
+## Precision checks
+
+INT8 recurrent state stores one FP32 scale per 64 values. It is independent
+of KV cache precision. On 16 overlapping synthetic 512-token inputs, INT8
+matched 8138 of 8192 greedy FP16 choices with identical input histories.
+Free-running sequences may diverge. Even with FP16 KV, CPU and CUDA differed
+on the second generated token for the planet-101 prompt.
+
+```sh
+cargo test --release
+cargo test --release cuda_tests::cuda_ -- --ignored --test-threads=1
+FALCON_BENCH_ARGS="--cuda-fast --cuda-parallel" TRACE=/tmp/fp.trace cargo test --release state_precision_trace -- --ignored
+FALCON_BENCH_ARGS="--turbo" TRACE=/tmp/i8.trace cargo test --release state_precision_trace -- --ignored
+```
+
+Only the internal precision test uses these environment variables.

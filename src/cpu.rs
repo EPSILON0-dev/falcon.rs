@@ -194,10 +194,6 @@ pub struct Engine<'a> {
     output_norm: &'a Tensor,
 }
 impl<'a> Engine<'a> {
-    #[cfg(test)]
-    pub fn new(w: &'a Weights) -> Self {
-        Self::with_format(w, None)
-    }
     pub fn with_format(w: &'a Weights, format: Option<Format>) -> Self {
         let layers = (0..24)
             .map(|i| {

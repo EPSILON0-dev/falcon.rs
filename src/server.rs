@@ -1,4 +1,4 @@
-use crate::{MAX_NEW, cli::Args, cpu, gguf::Model, opencl, tokenizer::Tokenizer};
+use crate::{MAX_NEW, cli::Args, cpu, gguf::Model, tokenizer::Tokenizer};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, OriginalUri, State},
@@ -282,18 +282,18 @@ impl<'a> Sequence<'a> {
 pub fn run(
     model: &Model,
     tok: &Tokenizer,
-    target: Option<opencl::Target>,
+    target: Option<usize>,
     args: &Args,
     port: u16,
 ) -> Result<(), Box<dyn Error>> {
     let batch = args.batch_size as usize;
     let context = args.context_length;
     let cpu = target.is_none();
-    let mut cl = target
-        .map(|d| opencl::Engine::from_args(&model.weights, batch, d, args))
+    let mut gpu = target
+        .map(|d| crate::cuda::Engine::from_args(&model.weights, batch, d, args))
         .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let (tx, mut rx) = mpsc::channel::<Job>(128);
+    let (tx, mut rx) = mpsc::channel::<Job>(batch.max(128));
     let app=Router::new()
         .route("/health",get(async ||Json(json!({"status":"ok"}))))
         .route("/v1/models",get(async ||Json(json!({"object":"list","data":[{"id":MODEL,"object":"model","created":0,"owned_by":"local"}]}))))
@@ -341,7 +341,7 @@ pub fn run(
                 sample |= seq.sampling();
             }
         }
-        let output = if let Some(engine) = &mut cl {
+        let output = if let Some(engine) = &mut gpu {
             match engine.batch(&rows, sample) {
                 Ok(tokens) => tokens,
                 Err(err) => {

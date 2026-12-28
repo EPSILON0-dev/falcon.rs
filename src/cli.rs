@@ -1,10 +1,9 @@
-use crate::{BATCH, CONTEXT, opencl};
+use crate::{BATCH, CONTEXT, cuda};
 use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Runtime {
     Cpu,
-    Cl,
     Cuda,
 }
 
@@ -17,82 +16,125 @@ pub enum Format {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Falcon H1 Tiny inference",
-    after_help = "Example: falconrs --runtime cl --device 0 --server --batch-size 8 --kv-cache-format int8"
+    next_line_help = true,
+    about = "Run Falcon H1 Tiny from a Q8_0 GGUF in model/.",
+    after_help = "Examples:
+  falconrs \"Explain recursion briefly\"         Generate one response
+  falconrs --runtime cpu \"Hello\"              Force CPU inference
+  falconrs --turbo --server                   Serve 256 slots at 2K
+  falconrs --turbo --server --batch-size 64 --context-length 8192
+  falconrs --turbo --benchmark --trace ids.json
+
+Turbo enables --cuda-fast, --cuda-i8 and --cuda-parallel. Explicit batch and
+context values override its defaults. Longer contexts and more slots use more VRAM."
 )]
 pub struct Args {
-    /// Prefer OpenCL when omitted. CUDA is reserved, not implemented.
-    #[arg(long, value_enum, ignore_case = true)]
+    /// Auto-select CUDA, then CPU. Forcing CUDA disables fallback.
+    #[arg(long, help_heading = "Device", value_enum, ignore_case = true)]
     runtime: Option<Runtime>,
     #[arg(long, hide = true, conflicts_with = "runtime")]
     cpu: bool,
     /// Zero-based index from --device-list within the runtime.
-    #[arg(long)]
+    #[arg(long, help_heading = "Device")]
     device: Option<usize>,
     /// List devices and exit without loading weights.
-    #[arg(long)]
+    #[arg(long, help_heading = "Device")]
     pub device_list: bool,
-    /// Token budget per stream, including the prompt.
-    #[arg(long, default_value_t=CONTEXT as u32, value_parser=clap::value_parser!(u32).range(1..=8192))]
+    /// Tokens per slot including input and output (1–8192).
+    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","2048"), default_value_t=CONTEXT as u32, value_parser=clap::value_parser!(u32).range(1..=8192))]
     pub context_length: u32,
-    /// Cache storage (default: FP16 on CL, reference FP32 on CPU).
-    #[arg(long, value_enum, ignore_case = true)]
+    /// Attention cache precision. INT8 saves memory. Default FP16 on CUDA, FP32 on CPU.
+    #[arg(
+        long,
+        help_heading = "Memory and batching",
+        value_enum,
+        ignore_case = true
+    )]
     pub kv_cache_format: Option<Format>,
     /// Serve HTTP instead of generating one response.
-    #[arg(long)]
+    #[arg(long, help_heading = "HTTP server")]
     pub server: bool,
-    #[arg(long, default_value="127.0.0.1", value_parser=["127.0.0.1","0.0.0.0"])]
+    /// Bind locally or expose the unauthenticated API on all IPv4 interfaces.
+    #[arg(long, help_heading="HTTP server", default_value="127.0.0.1", value_parser=["127.0.0.1","0.0.0.0"])]
     pub server_ip: String,
-    #[arg(long, value_parser=clap::value_parser!(u16).range(1..), help="HTTP port [default: 8080]")]
+    #[arg(long, help_heading="HTTP server", value_parser=clap::value_parser!(u16).range(1..), help="HTTP port [default: 8080]")]
     server_port: Option<u16>,
-    /// Maximum simultaneous server streams.
-    #[arg(long, default_value_t=BATCH as u8, value_parser=clap::value_parser!(u8).range(1..=64))]
-    pub batch_size: u8,
+    /// Maximum simultaneous streams (CUDA 1–256, CPU 1–64).
+    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","256"), default_value_t=BATCH as u16, value_parser=clap::value_parser!(u16).range(1..=256))]
+    pub batch_size: u16,
+    /// Measure CUDA decode throughput over 64 steps after a 20-token prompt.
+    #[arg(long, help_heading="Benchmark", conflicts_with_all=["server","prompt","device_list"])]
+    pub benchmark: bool,
+    /// Write generated token IDs as a JSON array.
+    #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
+    pub trace: Option<std::path::PathBuf>,
+    /// CUDA fast + INT8 state + parallel graphs. Defaults to 256 slots and 2K context.
+    #[arg(long, help_heading = "CUDA")]
+    pub turbo: bool,
+    /// Use FP16 Mamba state and parallel normalization. May change generated text.
+    #[arg(long, help_heading = "CUDA")]
+    pub cuda_fast: bool,
+    /// Store Mamba state in INT8 (overrides FP16, can change output).
+    #[arg(long, help_heading = "CUDA")]
+    pub cuda_i8: bool,
+    /// Reuse GPU launch plans when the number of active streams stays constant.
+    #[arg(long, help_heading = "CUDA")]
+    pub cuda_graphs: bool,
+    /// Overlap attention and Mamba. Enables graph replay.
+    #[arg(long, help_heading = "CUDA")]
+    pub cuda_parallel: bool,
+    /// Double-buffer weight loads on Tensor Cores. Experimental, slower on RTX 4060 Ti.
+    #[arg(long, help_heading = "CUDA")]
+    pub cuda_async: bool,
+    /// Text to generate from. One prompt uses one slot.
     pub prompt: Vec<String>,
 }
 
 impl Args {
-    pub fn select(&self) -> Result<Option<opencl::Target>, String> {
+    pub fn select(&self) -> Result<Option<usize>, String> {
         use Runtime::*;
         let runtime = if self.cpu { Some(Cpu) } else { self.runtime };
-        if runtime == Some(Cuda) {
-            return Err("CUDA is not implemented yet".into());
+        let cuda_flags = self.turbo
+            || self.cuda_fast
+            || self.cuda_i8
+            || self.cuda_graphs
+            || self.cuda_parallel
+            || self.cuda_async;
+        let require_cuda = cuda_flags || self.benchmark || runtime == Some(Cuda);
+        if require_cuda && runtime == Some(Cpu) {
+            return Err("CUDA options and --benchmark cannot be used with CPU".into());
         }
         let devices = if runtime == Some(Cpu) {
             vec![]
         } else {
-            opencl::devices()
+            cuda::devices()
         };
         if self.device_list {
-            if runtime != Some(Cl) {
+            if !require_cuda {
                 println!("cpu 0: Rust CPU");
             }
-            if devices.is_empty() && runtime != Some(Cpu) {
-                println!("cl: no devices found");
+            for (i, name) in devices.iter().enumerate() {
+                println!("cuda {i}: {name}");
             }
-            for (i, (p, d)) in devices.iter().enumerate() {
-                println!(
-                    "cl {i}: {} ({})",
-                    d.name().unwrap_or_default(),
-                    p.name().unwrap_or_default()
-                );
+            if devices.is_empty() && runtime != Some(Cpu) {
+                println!("cuda: no devices found");
             }
             return Ok(None);
         }
         let index = self.device.unwrap_or(0);
-        if runtime == Some(Cpu)
-            || (runtime.is_none() && devices.is_empty() && self.device.is_none())
-        {
-            if index != 0 {
-                return Err("Only CPU device 0 is available".into());
-            }
-            return Ok(None);
+        if require_cuda || !devices.is_empty() {
+            return devices
+                .get(index)
+                .map(|_| Some(index))
+                .ok_or_else(|| format!("No CUDA device {index}; try --device-list"));
         }
-        devices
-            .get(index)
-            .copied()
-            .map(Some)
-            .ok_or_else(|| format!("No OpenCL device {index}; try --device-list"))
+        if index != 0 {
+            return Err("Only CPU device 0 is available".into());
+        }
+        if self.batch_size as usize > BATCH {
+            return Err("CPU supports at most 64 slots".into());
+        }
+        Ok(None)
     }
     pub fn port(&self) -> Result<u16, String> {
         match (&self.prompt[..], self.server_port) {
@@ -147,7 +189,7 @@ mod tests {
     fn invalid_options() {
         for (flag, value) in [
             ("--batch-size", "0"),
-            ("--batch-size", "65"),
+            ("--batch-size", "257"),
             ("--context-length", "0"),
             ("--context-length", "8193"),
             ("--server-port", "65536"),
@@ -156,12 +198,6 @@ mod tests {
         ] {
             assert!(Args::try_parse_from(["falconrs", flag, value]).is_err());
         }
-        assert!(
-            Args::try_parse_from(["falconrs", "--runtime", "cuda"])
-                .unwrap()
-                .select()
-                .is_err()
-        );
         assert!(
             Args::try_parse_from(["falconrs", "--cpu", "--device", "1"])
                 .unwrap()

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with the same OpenCL ICD, affinity and worker count as the normal benchmark.
+# Train the Rust host code with the CUDA benchmark.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -8,7 +8,7 @@ mkdir -p "$CARGO_TARGET_DIR"
 dir=$(mktemp -d "$CARGO_TARGET_DIR/profiles.XXXXXXXX")
 dir=$(realpath "$dir")
 build=(--release --target "$host" --features context-2k --locked)
-bench=(cargo test "${build[@]}" stress_decode -- --ignored --nocapture)
+bench=(cargo run "${build[@]}" -- --runtime cuda --benchmark)
 flags=${RUSTFLAGS:-}
 export RUSTFLAGS="$flags -Cprofile-generate=$dir"
 "${bench[@]}"
