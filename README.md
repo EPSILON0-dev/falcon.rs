@@ -1,10 +1,10 @@
 # falcon.rs
 
-This is just a vibe-coded “what if?” experiment. It’s nowhere near useful or polished. It should go without saying: _don't use this anywhere near production_.
-
 A Rust inference engine for **Falcon-H1-Tiny-90M-Instruct**. It runs the Q8_0 GGUF on NVIDIA GPUs with custom CUDA kernels or on a CPU with a Rust reference implementation.
 
 On an RTX 4060 Ti 16 GB, the engine reached **~32,000 aggregate decode tokens/s** across 256 concurrent sequences. That's about **125 tokens/s per sequence** on a short prompt. [See the benchmark setup and trade-offs](BENCHMARK.md).
+
+> This is just a vibe-coded “what if?” experiment. It’s nowhere near useful or polished. It should go without saying: _don't use this anywhere near production_.
 
 ## Quick start
 
