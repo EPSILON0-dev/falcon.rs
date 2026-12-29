@@ -8,9 +8,11 @@ The kernel source, by default kernels/cuda/falcon.cu, is compiled as src/cuda.rs
 does for --turbo, with store_activation replaced by a raw float store. Its
 rotary kernel fills the K/V cache and rotates q. The attention kernel, and
 attention_split + attention_merge with several split counts, run for fp16 and
-int8 KV and contexts 8192, 260 and 37. A run fails unless every row
+int8 KV and contexts 8192, 260 and 37. attention_rope and attention_rope_split,
+which do rotary's work themselves, get the unrotated q and an erased cache entry
+for the current position. A run fails unless every row
   - is finite,
-  - has bit-identical output from the split and the single kernels, and
+  - has bit-identical output from all of these kernels,
   - is within an absolute error of 1e-4 of float64 attention over the cached
     K/V in the cases random, peaked and uniform. The case large, with scores up
     to +-1000, is judged at 1e-3: FP32 itself is only good to about 3e-4 there
@@ -108,12 +110,17 @@ class Kernels:
     """One compiled source with its buffers."""
 
     def __init__(self, path, arch, context, int8):
+        with open(path) as file:
+            self.has_rope = "void attention_rope(" in file.read()
+        self.context = context
         self.module = C.c_void_p()
         call("cuModuleLoadData", C.byref(self.module), compile_kernel(path, arch, context, int8))
+        self.kv_stride = 0
         layout = Buffer(5 * 4)
         self.launch("test_layout", 1, 1, layout)
         self.q_stride, self.k_stride, self.v_stride, self.out_stride, kv_stride = (
             layout.get(5).view(np.int32).tolist())
+        self.kv_stride = kv_stride
         self.meta = Buffer(SLOTS * 5 * 4)
         self.q = Buffer(SLOTS * self.q_stride * 4)
         self.k = Buffer(SLOTS * self.k_stride * 4)
@@ -144,6 +151,29 @@ class Kernels:
             buffer.put(padded)
         self.launch("rotary", 2, rows, self.table, self.meta, self.q, self.k, self.v, self.keys, self.values)
         return self.q.get(rows, self.q_stride)[:, :q.shape[1]].reshape(rows, HEADS, HEAD)
+
+    def rope_attention(self, slots, positions, q, splits):
+        """attention_rope after a rotary of the same rows, k and v: it gets q
+        unrotated and has to write the current K/V itself."""
+        rows = len(slots)
+        padded = np.full((rows, self.q_stride), np.nan, np.float32)
+        padded[:, :q.shape[1]] = q
+        self.q.put(padded)
+        for slot, position in zip(slots, positions):
+            offset = (slot * self.context + position) * self.kv_stride * 2
+            for buffer in [self.keys, self.values]:
+                call("cuMemsetD8_v2", C.c_uint64(buffer.address.value + offset), 0xFF,
+                     C.c_size_t(self.kv_stride * 2))
+        self.out.fill(0xFF)
+        self.partials.fill(0xFF)
+        if not splits:
+            self.launch("attention_rope", 2, rows, self.meta, self.q, self.keys, self.values, self.out,
+                        self.scales, self.table, self.k, self.v)
+        else:
+            self.launch("attention_rope_split", 2 * splits, rows, self.meta, self.q, self.keys,
+                        self.values, self.partials, self.table, self.k, self.v)
+            self.launch("attention_merge", 2, rows, self.meta, self.partials, self.out, self.scales)
+        return self.out.get(rows, self.out_stride)[:, :HEADS * HEAD].reshape(rows, HEADS, HEAD)
 
     def fill(self, slots, k, v):
         """k, v: [position, slot, 128]."""
@@ -282,6 +312,7 @@ class Checker:
         errors = [float(np.abs(out - want).max()) for out in outputs]  # NaN stays NaN
         self.worst[case] = max([self.worst.get(case, 0.0)] + [e if np.isfinite(e) else np.inf for e in errors])
         paths = ["single"] + [f"split {s}" for s in SPLITS]
+        paths += ["rope"] + [f"rope split {s}" for s in SPLITS]
         wrong = [f"{path} {e:.1e}" for path, e in zip(paths, errors) if not e < tolerance]
         differ = [path for path, out in zip(paths, outputs) if out.tobytes() != outputs[0].tobytes()]
         if wrong:
@@ -299,7 +330,10 @@ def batch(kernels, data, rows, checker, label):
     for kernel in kernels:
         # Rewrites position n - 1 of each cache with the same K and V.
         q = kernel.rotary(slots, positions, q_in, data.k[positions, slots], data.v[positions, slots])
-        results.append((q, [kernel.attention(len(rows), s) for s in [0] + SPLITS]))
+        outputs = [kernel.attention(len(rows), s) for s in [0] + SPLITS]
+        if kernel.has_rope:
+            outputs += [kernel.rope_attention(slots, positions, q_in, s) for s in [0] + SPLITS]
+        results.append((q, outputs))
     q, outputs = results[0]
     for r, (slot, n) in enumerate(rows):
         case = CASES[slot % 4]
@@ -334,6 +368,8 @@ def minus_infinity(kernel, data, int8, checker, label):
     q_in = unrotate(target, data.table[n - 1]).reshape(3, -1)
     q = kernel.rotary(slots, [n - 1] * 3, q_in, k[n - 1], v[n - 1])
     outputs = [kernel.attention(3, s) for s in [0] + SPLITS]
+    if kernel.has_rope:
+        outputs += [kernel.rope_attention(slots, [n - 1] * 3, q_in, s) for s in [0] + SPLITS]
     for r in range(3):
         with np.errstate(over="ignore"):
             assert np.isneginf(q[r, :, 31] * keys[empty[:, r], r][:, np.arange(HEADS) // 4, 31]).all()

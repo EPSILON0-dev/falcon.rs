@@ -763,9 +763,17 @@ DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float
 // while the current one is reduced. With Split, several CTAs share the tiles of a
 // cached head and leave the partials for attention_merge; otherwise one CTA
 // folds them itself and writes the output.
-template <bool Split>
+//
+// With Rope the block also does the work of rotary for its heads: it rotates its
+// queries while staging them and, if it reads the current position, caches that
+// key and value first. The few-row path saves a launch per layer this way.
+struct Rope {
+    const float *table, *k, *v;
+};
+
+template <bool Split, bool Rotate>
 DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const half *keys,
-                   const half *values, float *partials, char *out, float *scales) {
+                   const half *values, float *partials, char *out, float *scales, Rope rope) {
     meta += ROW * MetaWidth;
     int t = reg_tid_x(), warp = t / 32, group = reg_cta_x() % KvHeads;
     int n = meta[Position] + 1, head = group * QueriesPerKv;
@@ -781,8 +789,37 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
     keys += KV_OFFSET + group * HEAD_WORDS;
     values += KV_OFFSET + group * HEAD_WORDS;
     q += ROW * ProjectionStride + head * HeadWidth;
-    for (int i = t; i < QueriesPerKv * HeadWidth; i += Tile)
-        memory.q[i % HeadWidth][i / HeadWidth] = q[i];
+    if (Rotate) {
+        const float *angle = rope.table + (n - 1) * HeadWidth;
+        for (int i = t; i < QueriesPerKv * HeadWidth; i += Tile) {
+            int channel = i % HeadWidth, pair = i - channel / 32 * 32;
+            float a = q[pair], b = q[pair + 32];
+            float c = angle[channel % 32], s = angle[32 + channel % 32];
+            memory.q[channel][i / HeadWidth] = channel < 32 ? a * c - b * s : a * s + b * c;
+        }
+        if (last * Tile >= n) {
+            const float *k = rope.k + ROW * ProjectionStride + group * HeadWidth;
+            const float *v = rope.v + ROW * ProjectionStride + group * HeadWidth;
+            half *key = (half *)keys + (n - 1) * KV_STRIDE;
+            half *value = (half *)values + (n - 1) * KV_STRIDE;
+#if KV_INT8
+            if (!t)
+                cache_heads(key, value, k, v, angle);
+#else
+            if (t < 32) {
+                float c = angle[t], s = angle[t + 32];
+                vstore_half(k[t] * c - k[t + 32] * s, t, key);
+                vstore_half(k[t] * s + k[t + 32] * c, t + 32, key);
+                vstore_half(v[t], t, value);
+                vstore_half(v[t + 32], t + 32, value);
+            }
+#endif
+        }
+    } else {
+        for (int i = t; i < QueriesPerKv * HeadWidth; i += Tile)
+            memory.q[i % HeadWidth][i / HeadWidth] = q[i];
+    }
+    // Also makes the cached key and value visible to the thread that loads them.
     asm volatile("bar.sync 0;" ::: "memory");
 
     Chunk key[Chunks], value[Chunks];
@@ -819,7 +856,16 @@ KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
                       const half *__restrict__ keys, const half *__restrict__ values,
                       char *__restrict__ out, float *__restrict__ scales) {
     __attribute__((shared)) static TileMemory memory;
-    attend<false>(memory, meta, q, keys, values, nullptr, out, scales);
+    attend<false, false>(memory, meta, q, keys, values, nullptr, out, scales, {});
+}
+
+KERNEL void attention_rope(const int *__restrict__ meta, const float *__restrict__ q,
+                           half *__restrict__ keys, half *__restrict__ values,
+                           char *__restrict__ out, float *__restrict__ scales,
+                           const float *__restrict__ table, const float *__restrict__ k,
+                           const float *__restrict__ v) {
+    __attribute__((shared)) static TileMemory memory;
+    attend<false, true>(memory, meta, q, keys, values, nullptr, out, scales, {table, k, v});
 }
 
 // The grid holds KvHeads blocks per split in x.
@@ -827,7 +873,15 @@ KERNEL void attention_split(const int *__restrict__ meta, const float *__restric
                             const half *__restrict__ keys, const half *__restrict__ values,
                             float *__restrict__ partials) {
     __attribute__((shared)) static TileMemory memory;
-    attend<true>(memory, meta, q, keys, values, partials, nullptr, nullptr);
+    attend<true, false>(memory, meta, q, keys, values, partials, nullptr, nullptr, {});
+}
+
+KERNEL void attention_rope_split(const int *__restrict__ meta, const float *__restrict__ q,
+                                 half *__restrict__ keys, half *__restrict__ values,
+                                 float *__restrict__ partials, const float *__restrict__ table,
+                                 const float *__restrict__ k, const float *__restrict__ v) {
+    __attribute__((shared)) static TileMemory memory;
+    attend<true, true>(memory, meta, q, keys, values, partials, nullptr, nullptr, {table, k, v});
 }
 
 // One CTA per (row, cached head), warp h folding the partials of head h.

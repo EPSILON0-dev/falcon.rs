@@ -449,18 +449,25 @@ impl Engine {
         }
         Ok(f)
     }
-    // Attach the split-K form to the attention op just added.
+    // Attach the split-K form to the attention op just added. Arguments after
+    // scales are those of the rotary step inside attention_rope.
     fn split_attention(&mut self, partials: DevicePtr) -> Result<()> {
-        let tiles = self.function("attention_split")?;
-        let merge = self.function("attention_merge")?;
-        let op = self.ops.last_mut().ok_or("No attention op")?;
-        let &[meta, q, keys, values, out, scales] = op.args.as_slice() else {
+        let op = self.ops.last().ok_or("No attention op")?;
+        let &[meta, q, keys, values, out, scales, ref rope @ ..] = op.args.as_slice() else {
             return Err("Unexpected attention arguments".into());
         };
+        let tiles = self.function(if rope.is_empty() {
+            "attention_split"
+        } else {
+            "attention_rope_split"
+        })?;
+        let merge = self.function("attention_merge")?;
+        let tiles_args = [&[meta, q, keys, values, partials], rope].concat();
+        let op = self.ops.last_mut().ok_or("No attention op")?;
         op.split = Some(Split {
             tiles,
             merge,
-            tiles_args: vec![meta, q, keys, values, partials],
+            tiles_args,
             merge_args: vec![meta, partials, out, scales],
         });
         Ok(())
@@ -722,8 +729,24 @@ impl Engine {
             let values = self.alloc(kv_words * c * 2, None)?;
             // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
-            op!("rotary", 256, rope, meta, q, k, v, keys, values);
-            op!("attention", 256, meta, q, keys, values, a, s);
+            if self.tensor {
+                op!("rotary", 256, rope, meta, q, k, v, keys, values);
+                op!("attention", 256, meta, q, keys, values, a, s);
+            } else {
+                op!(
+                    "attention_rope",
+                    256,
+                    meta,
+                    q,
+                    keys,
+                    values,
+                    a,
+                    s,
+                    rope,
+                    k,
+                    v
+                );
+            }
             self.split_attention(partials)?;
             proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
             for op in &mut self.ops[branch_start..] {
