@@ -143,7 +143,130 @@ pub fn load(bytes: &[u8]) -> io::Result<Model> {
         }
         model.weights.insert(name, w);
     }
+    validate(&model.weights).map_err(|e| io::Error::new(InvalidData, e))?;
     Ok(model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    F32,
+    Q8,
+}
+
+// Every tensor the engines read, with its number of values. cpu.rs, cuda.rs and
+// the kernels index these without further checks, on the GPU out of bounds.
+fn expected_tensors() -> Vec<(String, Kind, usize)> {
+    use Kind::*;
+    let mut all = vec![
+        ("token_embd.weight".into(), Q8, 32768 * 512),
+        ("output_norm.weight".into(), F32, 512),
+    ];
+    for i in 0..24 {
+        for (name, kind, size) in [
+            ("attn_norm.weight", F32, 512),
+            // Projections: rows times the columns of their input. The CUDA engine
+            // concatenates the first four, and the two FFN ones, row after row.
+            ("attn_q.weight", Q8, 512 * 512),
+            ("attn_k.weight", Q8, 128 * 512),
+            ("attn_v.weight", Q8, 128 * 512),
+            ("ssm_in.weight", Q8, 1688 * 512),
+            ("attn_output.weight", Q8, 512 * 512),
+            // Four taps and a bias for each of the 896 convolution channels.
+            ("ssm_conv1d.weight", F32, 896 * 4),
+            ("ssm_conv1d.bias", F32, 896),
+            // One value per head of 32 channels.
+            ("ssm_dt.bias", F32, 24),
+            ("ssm_a", F32, 24),
+            ("ssm_d", F32, 24),
+            ("ssm_out.weight", Q8, 512 * 768),
+            ("ffn_norm", F32, 512),
+            ("ffn_up.weight", Q8, 768 * 512),
+            ("ffn_gate.weight", Q8, 768 * 512),
+            ("ffn_down.weight", Q8, 512 * 768),
+        ] {
+            all.push((format!("blk.{i}.{name}"), kind, size));
+        }
+    }
+    all
+}
+
+fn validate(weights: &Weights) -> Result<(), String> {
+    let kind_name = |kind| if kind == Kind::F32 { "f32" } else { "Q8_0" };
+    for (name, kind, size) in expected_tensors() {
+        let expected = format!("{size} {} values", kind_name(kind));
+        let Some(tensor) = weights.get(&name) else {
+            return Err(format!("Tensor {name} is missing: expected {expected}"));
+        };
+        // The loader fills only the vector of the tensor's type.
+        let (found, actual) = if tensor.blocks.is_empty() {
+            (Kind::F32, tensor.floats.len())
+        } else {
+            (Kind::Q8, tensor.blocks.len() * 32)
+        };
+        if (found, actual) != (kind, size) {
+            return Err(format!(
+                "Tensor {name}: expected {expected}, found {actual} {} values",
+                kind_name(found)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn weight_validation() {
+    let tensor = |kind, size| match kind {
+        Kind::F32 => Tensor {
+            floats: vec![0.; size],
+            blocks: vec![],
+        },
+        Kind::Q8 => Tensor {
+            floats: vec![],
+            blocks: vec![([0; 32], 0.); size / 32],
+        },
+    };
+    let mut weights: Weights = expected_tensors()
+        .into_iter()
+        .map(|(name, kind, size)| (name, tensor(kind, size)))
+        .collect();
+    assert_eq!(validate(&weights), Ok(()));
+    // Replaces one tensor, or removes it, and returns the error.
+    let mut broken = |name: &str, replacement: Option<Tensor>| {
+        let original = weights.remove(name).unwrap();
+        if let Some(t) = replacement {
+            weights.insert(name.into(), t);
+        }
+        let error = validate(&weights).unwrap_err();
+        weights.insert(name.into(), original);
+        error
+    };
+    assert_eq!(
+        broken("blk.23.ssm_a", None),
+        "Tensor blk.23.ssm_a is missing: expected 24 f32 values"
+    );
+    assert_eq!(
+        broken("blk.3.ssm_conv1d.weight", Some(tensor(Kind::F32, 3583))),
+        "Tensor blk.3.ssm_conv1d.weight: expected 3584 f32 values, found 3583 f32 values"
+    );
+    assert_eq!(
+        broken("output_norm.weight", Some(tensor(Kind::F32, 513))),
+        "Tensor output_norm.weight: expected 512 f32 values, found 513 f32 values"
+    );
+    assert_eq!(
+        broken(
+            "blk.0.ffn_up.weight",
+            Some(tensor(Kind::Q8, 768 * 512 - 32))
+        ),
+        "Tensor blk.0.ffn_up.weight: expected 393216 Q8_0 values, found 393184 Q8_0 values"
+    );
+    assert_eq!(
+        broken("token_embd.weight", Some(tensor(Kind::F32, 32768 * 512))),
+        "Tensor token_embd.weight: expected 16777216 Q8_0 values, found 16777216 f32 values"
+    );
+    assert_eq!(
+        broken("blk.1.ffn_norm", Some(tensor(Kind::Q8, 512))),
+        "Tensor blk.1.ffn_norm: expected 512 f32 values, found 512 Q8_0 values"
+    );
 }
 
 #[test]
