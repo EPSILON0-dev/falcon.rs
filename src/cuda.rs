@@ -170,7 +170,36 @@ fn gpu_arch(major: i32, minor: i32) -> i32 {
     newest.unwrap_or(GPU_ARCHS[0])
 }
 
+// Positions per attention tile and floats per tile partial, as in
+// kernels/cuda/falcon.cu.
+const ATTENTION_TILE: usize = 128;
+const PARTIAL_FLOATS: usize = 64 + 2;
+
+// The split-K form of an attention op: a tile kernel writes partials to memory and
+// a merge kernel folds them, with the same results as the single kernel.
+struct Split {
+    tiles: Function,
+    merge: Function,
+    tiles_args: Vec<u64>,
+    merge_args: Vec<u64>,
+}
+
+// The single attention kernel runs one block per (row, KV head), and a block
+// walks its tiles one after another, so few rows leave the GPU waiting on memory.
+// Split-K spreads the tiles over `splits` blocks, up to one per tile of the
+// longest row and about 1024 blocks in all. With 256 rows every SM already has
+// six blocks and splitting did not pay (tuned on an RTX 5080, 84 SMs). Powers of
+// two keep the splits, and with them the captured graph, stable as rows grow.
+fn attention_splits(rows: usize, longest: usize) -> usize {
+    if rows >= 256 {
+        return 1;
+    }
+    let tiles = longest.div_ceil(ATTENTION_TILE).next_power_of_two();
+    tiles.min(1 << (1024 / (2 * rows)).ilog2())
+}
+
 struct Op {
+    split: Option<Split>,
     branch: bool,
     join: bool,
     function: Function,
@@ -184,8 +213,8 @@ pub struct Engine {
     module: Module,
     allocations: Vec<DevicePtr>,
     // Bound the cache to one prefill and one decode graph.
-    graphs: [(usize, Ctx); 2],
-    previous: [usize; 2],
+    graphs: [((usize, usize), Ctx); 2],
+    previous: [(usize, usize); 2],
     branch: Ctx,
     fence: Ctx,
     capture: Ctx,
@@ -306,6 +335,19 @@ impl Engine {
         } else {
             (name.to_string(), width, tile)
         };
+        let function = self.function(&name)?;
+        self.ops.push(Op {
+            split: None,
+            branch: false,
+            join: false,
+            function,
+            width,
+            tile,
+            args,
+        });
+        Ok(())
+    }
+    fn function(&self, name: &str) -> Result<Function> {
         let mut f = ptr::null_mut();
         let name = CString::new(name).unwrap();
         unsafe {
@@ -314,13 +356,21 @@ impl Engine {
                 "find kernel",
             )?;
         }
-        self.ops.push(Op {
-            branch: false,
-            join: false,
-            function: f,
-            width,
-            tile,
-            args,
+        Ok(f)
+    }
+    // Attach the split-K form to the attention op just added.
+    fn split_attention(&mut self, partials: DevicePtr) -> Result<()> {
+        let tiles = self.function("attention_split")?;
+        let merge = self.function("attention_merge")?;
+        let op = self.ops.last_mut().ok_or("No attention op")?;
+        let &[meta, q, keys, values, out, scales] = op.args.as_slice() else {
+            return Err("Unexpected attention arguments".into());
+        };
+        op.split = Some(Split {
+            tiles,
+            merge,
+            tiles_args: vec![meta, q, keys, values, partials],
+            merge_args: vec![meta, partials, out, scales],
         });
         Ok(())
     }
@@ -356,8 +406,8 @@ impl Engine {
         let fp16 = args.cuda_fp16;
         let tensor = major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
-            graphs: [(0, ptr::null_mut()); 2],
-            previous: [0; 2],
+            graphs: [((0, 0), ptr::null_mut()); 2],
+            previous: [(0, 0); 2],
             branch: ptr::null_mut(),
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
@@ -505,6 +555,8 @@ impl Engine {
         let k = z!(128);
         let v = z!(128);
         let att_out = z!(512);
+        // Split-K attention: one partial per row, query head and tile.
+        let partials = z!(8 * context.div_ceil(ATTENTION_TILE) * PARTIAL_FLOATS);
         let input = z!(1688);
         let conv = z!(896);
         let m_out = z!(512);
@@ -558,6 +610,7 @@ impl Engine {
             let branch_start = self.ops.len();
             op!("rotary", 256, rope, meta, q, k, v, keys, values);
             op!("attention", 256, meta, q, keys, values, a, s);
+            self.split_attention(partials)?;
             proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
@@ -664,9 +717,14 @@ impl Engine {
                 self.prefill_end
             };
             let mode = sample as usize;
-            let (width, exec) = self.graphs[mode];
-            let stable = self.previous[mode] == rows.len();
-            self.previous[mode] = rows.len();
+            // A graph fixes the grids, so the split count is fixed for the
+            // whole chunk and is part of the cache key.
+            let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
+            let splits = attention_splits(rows.len(), longest);
+            let shape = (rows.len(), splits);
+            let (cached, exec) = self.graphs[mode];
+            let stable = self.previous[mode] == shape;
+            self.previous[mode] = shape;
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
                 for op in &mut self.ops[..end] {
@@ -686,32 +744,42 @@ impl Engine {
                     } else {
                         stream
                     };
-                    let mut params = [ptr::null_mut(); 12];
-                    for (p, arg) in params[..op.args.len()].iter_mut().zip(&mut op.args) {
-                        *p = (arg as *mut u64).cast();
-                    }
+                    let launch = |function, grid_x: usize, args: &mut Vec<u64>, block: usize| {
+                        let mut params = [ptr::null_mut(); 12];
+                        for (p, arg) in params[..args.len()].iter_mut().zip(args) {
+                            *p = (arg as *mut u64).cast();
+                        }
+                        check(
+                            (self.driver.launch)(
+                                function,
+                                grid_x as u32,
+                                rows.len().div_ceil(op.tile) as u32,
+                                1,
+                                block as u32,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "kernel launch",
+                        )
+                    };
                     let block = (op.width & op.width.wrapping_neg()).min(128);
-                    check(
-                        (self.driver.launch)(
-                            op.function,
-                            (op.width / block) as u32,
-                            rows.len().div_ceil(op.tile) as u32,
-                            1,
-                            block as u32,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            ptr::null_mut(),
-                        ),
-                        "kernel launch",
-                    )?;
+                    let grid = op.width / block;
+                    match &mut op.split {
+                        Some(split) if splits > 1 => {
+                            launch(split.tiles, grid * splits, &mut split.tiles_args, block)?;
+                            launch(split.merge, grid, &mut split.merge_args, block)?;
+                        }
+                        _ => launch(op.function, grid, &mut op.args, block)?,
+                    }
                 }
                 Ok(())
             };
             let mut dispatch = dispatch;
-            if width == rows.len() {
+            if cached == shape {
                 check((self.driver.replay)(exec, ptr::null_mut()), "graph replay")?;
             } else if stable && !self.capture.is_null() {
                 // Capture only repeated shapes. Replay on the default stream so
@@ -736,15 +804,15 @@ impl Engine {
                 if !exec.is_null() {
                     (self.driver.exec_destroy)(exec);
                 }
-                self.graphs[mode] = (rows.len(), next);
+                self.graphs[mode] = (shape, next);
                 check((self.driver.replay)(next, ptr::null_mut()), "graph launch")?;
             } else {
                 dispatch(ptr::null_mut())?;
             }
             // The default stream orders replays without a host round trip.
             for _ in 1..steps {
-                let (cached_width, graph) = self.graphs[mode];
-                if cached_width == rows.len() {
+                let (cached, graph) = self.graphs[mode];
+                if cached == shape {
                     check((self.driver.replay)(graph, ptr::null_mut()), "chunk replay")?;
                 } else {
                     dispatch(ptr::null_mut())?;

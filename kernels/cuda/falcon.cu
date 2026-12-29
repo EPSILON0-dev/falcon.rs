@@ -107,6 +107,7 @@ DEVICE void vstore_half(float x, size_t i, half *p) {
 // Falcon H1 Tiny dimensions. Engine::setup allocates the corresponding buffers.
 constexpr int ModelWidth = 512, VocabSize = 32768, FfnWidth = 768;
 constexpr int HeadWidth = 64, QueriesPerKv = 4, KvWidth = 2 * HeadWidth;
+constexpr int KvHeads = 2, QueryHeads = KvHeads * QueriesPerKv;
 
 // SSM input projection: [gate | convolution input | per-head deltas].
 // Convolution output: [x | B | C]. Each channel has StateSize recurrent values.
@@ -604,6 +605,30 @@ DEVICE void fold(Partial &all, const Partial &next) {
     all.peak = peak;
 }
 
+// Split launches pass partials through VRAM, one per row, query head and tile:
+// the value sums by channel, then the peak and the total.
+constexpr int PartialFloats = HeadWidth + 2;
+constexpr int MaxTiles = (CONTEXT + Tile - 1) / Tile;
+
+DEVICE float *partials_of(float *partials, int h) {
+    return partials + (size_t)(ROW * QueryHeads + h) * MaxTiles * PartialFloats;
+}
+
+DEVICE void write_partial(const Partial &part, float *dst) {
+    int lane = reg_tid_x() % 32;
+    dst[2 * lane] = part.sum[0];
+    dst[2 * lane + 1] = part.sum[1];
+    if (!lane) {
+        dst[HeadWidth] = part.peak;
+        dst[HeadWidth + 1] = part.total;
+    }
+}
+
+DEVICE Partial read_partial(const float *src) {
+    int lane = reg_tid_x() % 32;
+    return {src[HeadWidth], src[HeadWidth + 1], {src[2 * lane], src[2 * lane + 1]}};
+}
+
 // Normalize, then regroup the channels for store_activation, which packs one
 // warp of consecutive outputs. stage is a shared array of the warp.
 DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float *scales) {
@@ -616,16 +641,26 @@ DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float
     store_activation(hi, h * HeadWidth + lane + 32, out, scales);
 }
 
-// One CTA per (row, cached head): every thread scores one position of a tile for
-// the four query heads, then warp h reduces head h. The next tile is loaded while
-// the current one is reduced.
-KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
-                      const half *__restrict__ keys, const half *__restrict__ values,
-                      char *__restrict__ out, float *__restrict__ scales) {
-    __attribute__((shared)) static TileMemory memory;
+// A CTA serves one (row, cached head): every thread scores one position of a tile
+// for the four query heads, then warp h reduces head h. The next tile is loaded
+// while the current one is reduced. With Split, several CTAs share the tiles of a
+// cached head and leave the partials for attention_merge; otherwise one CTA
+// folds them itself and writes the output.
+template <bool Split>
+DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const half *keys,
+                   const half *values, float *partials, char *out, float *scales) {
     meta += ROW * MetaWidth;
-    int t = reg_tid_x(), warp = t / 32, group = reg_cta_x();
+    int t = reg_tid_x(), warp = t / 32, group = reg_cta_x() % KvHeads;
     int n = meta[Position] + 1, head = group * QueriesPerKv;
+    int first = 0, last = (n + Tile - 1) / Tile;
+    if (Split) {
+        int part = reg_cta_x() / KvHeads, parts = reg_ncta_x() / KvHeads, tiles = last;
+        first = tiles * part / parts;
+        last = tiles * (part + 1) / parts;
+        if (first == last)
+            return;
+        partials = partials_of(partials, head + warp);
+    }
     keys += KV_OFFSET + group * HEAD_WORDS;
     values += KV_OFFSET + group * HEAD_WORDS;
     q += ROW * ModelWidth + head * HeadWidth;
@@ -634,26 +669,73 @@ KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
     asm volatile("bar.sync 0;" ::: "memory");
 
     Chunk key[Chunks], value[Chunks];
-    if (t < n) {
-        load_head(key, keys + t * KV_STRIDE);
-        load_head(value, values + t * KV_STRIDE);
+    int position = first * Tile + t;
+    if (position < n) {
+        load_head(key, keys + position * KV_STRIDE);
+        load_head(value, values + position * KV_STRIDE);
     }
     Partial all = no_positions();
-    for (int first = 0; first < n; first += Tile) {
-        int count = n - first < Tile ? n - first : Tile, next = first + Tile + t;
+    for (int tile = first; tile < last; ++tile) {
+        int count = n - tile * Tile < Tile ? n - tile * Tile : Tile;
         if (t < count) {
             score_position(memory, t, key);
             stage_values(memory, t, value);
         }
-        if (next < n) {
-            load_head(key, keys + next * KV_STRIDE);
-            load_head(value, values + next * KV_STRIDE);
+        position += Tile;
+        if (tile + 1 < last && position < n) {
+            load_head(key, keys + position * KV_STRIDE);
+            load_head(value, values + position * KV_STRIDE);
         }
         asm volatile("bar.sync 0;" ::: "memory");
-        fold(all, reduce_tile(memory, warp, count));
+        Partial part = reduce_tile(memory, warp, count);
+        if (Split)
+            write_partial(part, partials + tile * PartialFloats);
+        else
+            fold(all, part);
         asm volatile("bar.sync 0;" ::: "memory");
     }
-    store_head(all, head + warp, memory.scores[warp], out, scales);
+    if (!Split)
+        store_head(all, head + warp, memory.scores[warp], out, scales);
+}
+
+KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
+                      const half *__restrict__ keys, const half *__restrict__ values,
+                      char *__restrict__ out, float *__restrict__ scales) {
+    __attribute__((shared)) static TileMemory memory;
+    attend<false>(memory, meta, q, keys, values, nullptr, out, scales);
+}
+
+// The grid holds KvHeads blocks per split in x.
+KERNEL void attention_split(const int *__restrict__ meta, const float *__restrict__ q,
+                            const half *__restrict__ keys, const half *__restrict__ values,
+                            float *__restrict__ partials) {
+    __attribute__((shared)) static TileMemory memory;
+    attend<true>(memory, meta, q, keys, values, partials, nullptr, nullptr);
+}
+
+// One CTA per (row, cached head), warp h folding the partials of head h.
+KERNEL void attention_merge(const int *__restrict__ meta, float *__restrict__ partials,
+                            char *__restrict__ out, float *__restrict__ scales) {
+    __attribute__((shared)) static float stage[QueriesPerKv][HeadWidth];
+    meta += ROW * MetaWidth;
+    int warp = reg_tid_x() / 32, h = reg_cta_x() * QueriesPerKv + warp;
+    int tiles = (meta[Position] + Tile) / Tile;
+    const float *src = partials_of(partials, h);
+    Partial all = no_positions();
+    // Load a block of partials ahead so the loads overlap; fold in tile order.
+    constexpr int Block = 8;
+    for (int first = 0; first < tiles; first += Block) {
+        Partial part[Block];
+#pragma unroll
+        for (int i = 0; i < Block; ++i)
+            if (first + i < tiles)
+                part[i] = read_partial(src + (first + i) * PartialFloats);
+#pragma unroll
+        for (int i = 0; i < Block; ++i)
+            if (first + i < tiles)
+                fold(all, part[i]);
+    }
+    store_head(all, h, stage[warp], out, scales);
 }
 
 KERNEL void conv(const int *__restrict__ meta, const float *__restrict__ input,
