@@ -494,7 +494,10 @@ impl Engine {
         rows: usize,
         cols: usize,
     ) -> Result<(DevicePtr, DevicePtr)> {
-        if t.blocks.len() != rows * cols / 32 || rows % 8 != 0 || cols % 128 != 0 {
+        if t.blocks.len() != rows * cols / 32
+            || !rows.is_multiple_of(8)
+            || !cols.is_multiple_of(128)
+        {
             return Err("Unexpected CUDA matrix shape".into());
         }
         let table = std::array::from_fn(|i| e4m3_value(i as u8));

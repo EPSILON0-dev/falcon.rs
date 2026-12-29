@@ -689,19 +689,20 @@ fn logit_quality() {
             let next = ids[row][pos + 1];
             for c in 0..n {
                 let Some(p) = &probs[c] else { continue };
-                for set in 0..2 {
+                // The second set holds the positions of the CPU files.
+                for (set, sum) in nll[c].iter_mut().enumerate() {
                     if set == 0 || on_cpu {
-                        nll[c][set].0 -= p.0[next];
-                        nll[c][set].1 += 1;
+                        sum.0 -= p.0[next];
+                        sum.1 += 1;
                     }
                 }
                 for r in 0..refs {
                     if r != c {
                         let (a, b) = (of(r).unwrap(), of(c).unwrap());
                         let pa = probs[r].as_ref().unwrap();
-                        for set in 0..2 {
+                        for (set, difference) in all[r * n + c].iter_mut().enumerate() {
                             if set == 0 || on_cpu {
-                                all[r * n + c][set].add(a, b, pa, p);
+                                difference.add(a, b, pa, p);
                             }
                         }
                     }
