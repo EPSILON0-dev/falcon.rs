@@ -241,18 +241,32 @@ KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
 // of each weight row) for up to four rows, reusing each weight word across them.
 // Thread t handles block t / Cols and leaves the block's FP32 terms in shared
 // memory, where they are added in block order.
+
+// The row count is in global memory, so a kernel loads its weights before it
+// reads it: a branch on the count would hold them back.
+struct Words {
+    int w[8];
+};
+
+INLINE DEVICE Words load_words(const int *q, int stride, int col, int b) {
+    Words words;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        words.w[j] = q[(8 * b + j) * stride + col];
+    return words;
+}
+
 template <int Cols, int Rows>
-INLINE DEVICE void split_terms(const int *q, const float *d, const int *a, const float *s,
+INLINE DEVICE void split_terms(const Words &words, const float *d, const int *a, const float *s,
                                int stride, int base, int col, int b, float (*terms)[4 * Cols]) {
     int c = reg_tid_x() % Cols;
     int sum[Rows] = {};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        int w = q[(8 * b + j) * stride + col];
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
             int v = a[(base + r) * Q8WordsPerRow + b * 8 + j];
-            asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(sum[r]) : "r"(w), "r"(v));
+            asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(sum[r]) : "r"(words.w[j]), "r"(v));
         }
     }
 #pragma unroll
@@ -271,27 +285,22 @@ DEVICE float add_terms(const float (*terms)[4 * Cols], int i) {
 
 constexpr int SplitCols = 8;
 
-template <int Blocks, int Rows>
-DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s, float *y,
-                      int stride, int base, int count, float (*terms)[4 * SplitCols]) {
-    int t = reg_tid_x(), col = reg_cta_x() * SplitCols + t % SplitCols;
-    split_terms<SplitCols, Rows>(q, d, a, s, stride, base, col, t / SplitCols, terms);
-    asm volatile("bar.sync 0;" ::: "memory");
-    int r = t / SplitCols;
-    if (r < Rows && r < count)
-        y[(base + r) * stride + col] = add_terms<Blocks, SplitCols>(terms, t);
-}
-
 // Four streams per CTA, padding only the last tile. A tile with one stream,
 // as in single-prompt generation, skips the other three.
 template <int Blocks>
 DEVICE void gemm_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
                         const int *meta, int stride, float (*terms)[4 * SplitCols]) {
+    int t = reg_tid_x(), col = reg_cta_x() * SplitCols + t % SplitCols, b = t / SplitCols;
+    Words words = load_words(q, stride, col, b);
     int base = ROW * 4, count = meta[BatchSize] - base;
     if (count == 1)
-        gemm_rows<Blocks, 1>(q, d, a, s, y, stride, base, count, terms);
+        split_terms<SplitCols, 1>(words, d, a, s, stride, base, col, b, terms);
     else
-        gemm_rows<Blocks, 4>(q, d, a, s, y, stride, base, count, terms);
+        split_terms<SplitCols, 4>(words, d, a, s, stride, base, col, b, terms);
+    asm volatile("bar.sync 0;" ::: "memory");
+    int r = t / SplitCols;
+    if (r < 4 && r < count)
+        y[(base + r) * stride + col] = add_terms<Blocks, SplitCols>(terms, t);
 }
 
 #define GEMM_KERNEL(blocks)                                                                        \
@@ -310,35 +319,28 @@ GEMM_KERNEL(24)
 // Its threads are split between the two projections, and warp r packs row r.
 constexpr int SwigluBlocks = 16;
 
-template <int Rows>
-DEVICE void gemm_swiglu_rows(const int *q, const float *d, const int *a, const float *s,
-                             char *out, float *scales, int stride, int base, int count,
-                             float (*up)[4 * WarpSize], float (*gate)[4 * WarpSize]) {
-    int t = reg_tid_x(), col = reg_cta_x() * WarpSize + t % WarpSize, part = t / WarpSize;
-    if (part < SwigluBlocks)
-        split_terms<WarpSize, Rows>(q, d, a, s, stride, base, col, part, up);
-    else
-        split_terms<WarpSize, Rows>(q, d, a, s, stride, base, stride / 2 + col,
-                                    part - SwigluBlocks, gate);
-    asm volatile("bar.sync 0;" ::: "memory");
-    int r = part;
-    if (r < Rows && r < count)
-        store_activation(add_terms<SwigluBlocks, WarpSize>(up, t) *
-                             silu(add_terms<SwigluBlocks, WarpSize>(gate, t)),
-                         col, out, scales, base + r);
-}
-
 KERNEL __attribute__((launch_bounds(2 * SwigluBlocks * WarpSize))) void
 gemm_swiglu16(const int *__restrict__ q, const float *__restrict__ d, const int *__restrict__ a,
               const float *__restrict__ s, char *__restrict__ out, float *__restrict__ scales,
               const int *__restrict__ meta, int stride) {
-    __attribute__((shared)) static float up[SwigluBlocks][4 * WarpSize];
-    __attribute__((shared)) static float gate[SwigluBlocks][4 * WarpSize];
+    // The terms of up, then those of gate.
+    __attribute__((shared)) static float terms[2 * SwigluBlocks][4 * WarpSize];
+    int t = reg_tid_x(), col = reg_cta_x() * WarpSize + t % WarpSize, part = t / WarpSize;
+    int projection = part / SwigluBlocks, b = part % SwigluBlocks;
+    int column = projection * (stride / 2) + col;
+    float(*own)[4 * WarpSize] = terms + projection * SwigluBlocks;
+    Words words = load_words(q, stride, column, b);
     int base = ROW * 4, count = meta[BatchSize] - base;
     if (count == 1)
-        gemm_swiglu_rows<1>(q, d, a, s, out, scales, stride, base, count, up, gate);
+        split_terms<WarpSize, 1>(words, d, a, s, stride, base, column, b, own);
     else
-        gemm_swiglu_rows<4>(q, d, a, s, out, scales, stride, base, count, up, gate);
+        split_terms<WarpSize, 4>(words, d, a, s, stride, base, column, b, own);
+    asm volatile("bar.sync 0;" ::: "memory");
+    int r = part;
+    if (r < 4 && r < count)
+        store_activation(add_terms<SwigluBlocks, WarpSize>(terms, t) *
+                             silu(add_terms<SwigluBlocks, WarpSize>(terms + SwigluBlocks, t)),
+                         col, out, scales, base + r);
 }
 
 #if TENSOR
