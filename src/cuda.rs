@@ -199,11 +199,11 @@ struct Split {
 // The single attention kernel runs one block per (row, KV head), and a block
 // walks its tiles one after another, so few rows leave the GPU waiting on memory.
 // Split-K spreads the tiles over `splits` blocks, up to one per tile of the
-// longest row and about 1024 blocks in all. With 256 rows every SM already has
-// six blocks and splitting did not pay (tuned on an RTX 5080, 84 SMs). Powers of
-// two keep the splits, and with them the captured graph, stable as rows grow.
-// An INT8 block holds less in registers and kept gaining up to about 8192 blocks,
-// also with 256 rows.
+// longest row, with a limit on the blocks in all (tuned on an RTX 5080, 84 SMs).
+// FP16: about 1024; with 256 rows every SM already has six blocks and splitting
+// did not pay. INT8 blocks hold less in registers and kept gaining up to about
+// 8192, also with 256 rows. Powers of two keep the splits, and with them the
+// captured graph, stable as rows grow.
 fn attention_splits(rows: usize, longest: usize, int8: bool) -> usize {
     let (blocks, most_rows) = if int8 { (8192, 256) } else { (1024, 255) };
     if rows > most_rows {
