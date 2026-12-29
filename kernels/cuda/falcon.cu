@@ -461,6 +461,8 @@ KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
     float peak = -__builtin_inff(), total = 0;
     for (int t = lane; t < n; t += 32) {
         float sum = 0;
+// The unrolled loads overlap; the additions keep their order.
+#pragma unroll 16
         for (int i = 0; i < HeadWidth; ++i)
 #if KV_INT8
             sum += q[h * HeadWidth + i] * read_kv(keys, t, offset + i);
@@ -491,7 +493,24 @@ KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
     values += KV_OFFSET;
     float lo = 0, hi = 0;
-    for (int t = 0; t < n; t++) {
+    // Load a block of positions ahead so the loads overlap; add in the same order.
+    constexpr int Positions = 8;
+    int t = 0;
+    for (; t + Positions <= n; t += Positions) {
+        float p[Positions], a[Positions], b[Positions];
+#pragma unroll
+        for (int j = 0; j < Positions; ++j) {
+            p[j] = scores[t + j];
+            a[j] = read_kv(values, t + j, offset + lane);
+            b[j] = read_kv(values, t + j, offset + lane + 32);
+        }
+#pragma unroll
+        for (int j = 0; j < Positions; ++j) {
+            lo += p[j] * a[j];
+            hi += p[j] * b[j];
+        }
+    }
+    for (; t < n; t++) {
         lo += scores[t] * read_kv(values, t, offset + lane);
         hi += scores[t] * read_kv(values, t, offset + lane + 32);
     }
