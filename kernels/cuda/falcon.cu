@@ -171,6 +171,25 @@ KERNEL void embed(const int *__restrict__ meta, const char *__restrict__ q,
     do_embed(ROW, get_global_id(0), meta, q, d, x);
 }
 
+// Where the Q8 byte and the block scale of a row's channel go. For the tensor
+// core 8 rows share a tile per block, [half of the block][row][16 bytes], so
+// that the lanes of a warp load an mma operand from 128 consecutive bytes, not
+// from 8 rows 768 bytes apart. Scales are [block][row] per 16 rows.
+DEVICE size_t activation_byte(size_t row, int i) {
+#if TENSOR
+    return row / 8 * 8 * ActivationStride + i / 32 * 256 + i % 32 / 16 * 128 + row % 8 * 16 + i % 16;
+#else
+    return row * ActivationStride + i;
+#endif
+}
+DEVICE size_t activation_scale(size_t row, int i) {
+#if TENSOR
+    return row / TileRows * TileRows * ScalesPerRow + i / 32 * TileRows + row % TileRows;
+#else
+    return row * ScalesPerRow + i / 32;
+#endif
+}
+
 // Each aligned warp owns one complete Q8 block. Channel i belongs to the row of
 // the block unless the caller, whose blocks cover several rows, says otherwise.
 DEVICE void store_activation(float v, int i, char *out, float *scales, size_t row = ROW) {
@@ -185,8 +204,8 @@ DEVICE void store_activation(float v, int i, char *out, float *scales, size_t ro
     }
     float scale = peak / 127.f;
     if (!(i % 32))
-        scales[row * ScalesPerRow + i / 32] = scale;
-    out[row * ActivationStride + i] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
+        scales[activation_scale(row, i)] = scale;
+    out[activation_byte(row, i)] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
 #endif
 }
 
@@ -373,7 +392,9 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
 #else
 #pragma unroll
     for (int b = 0; b < Blocks; ++b) {
-        const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
+        // The tiles of activation_byte: eight rows below follow 8 rows later,
+        // the second half of the block 32 words later.
+        const int *x = a + row * Q8WordsPerRow + b * 64 + lane;
 #if ASYNC_LOAD
         if (b + 1 < Blocks)
             stage(buf[(b + 1) % 2], q + ((b + 1) * stride + col) * 8, lane);
@@ -390,12 +411,12 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
         asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
-            : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[4]), "r"(x[8 * Q8WordsPerRow + 4]),
+            : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[32]), "r"(x[8 * Q8WordsPerRow + 32]),
               "r"(w[0]), "r"(w[32]));
 #pragma unroll
         for (int i = 0; i < 4; i++)
             acc[i] += z[i] * d[b * stride + col + 2 * columnPair + i % 2] *
-                      s[(row + rowInHalf + i / 2 * 8) * ScalesPerRow + b];
+                      s[row * ScalesPerRow + b * TileRows + rowInHalf + i / 2 * 8];
     }
 #endif
 }
