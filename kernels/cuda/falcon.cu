@@ -221,36 +221,59 @@ KERNEL void norm_pack(float *x, const float *w, const float *left, const float *
         store_activation(x[i] * inv * w[i], i, out, scales);
 }
 
+// Projections are specialized by their number of 32-column blocks, a constant
+// that lets the loops unroll fully. Engine::op picks the entry point by name.
+#define PROJECTION_KERNEL(kind, blocks)                                                            \
+    KERNEL void kind##blocks(const int *__restrict__ q, const float *__restrict__ d,               \
+                             const int *__restrict__ a, const float *__restrict__ s,               \
+                             float *__restrict__ y, const int *__restrict__ meta, int stride) {    \
+        kind##_blocks<blocks>(q, d, a, s, y, meta, stride);                                        \
+    }
+
 // Each warp reads contiguous packed Q8 words across output channels.
-// Reuse each weight word across four streams, padding only the last tile.
-KERNEL void gemm(const int *__restrict__ q, const float *__restrict__ d, const int *__restrict__ a,
-                 const float *__restrict__ s, int blocks, float *__restrict__ y,
-                 const int *__restrict__ meta, int stride) {
+// Reuse each weight word across Rows streams starting at base.
+template <int Blocks, int Rows>
+DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s, float *y,
+                      int stride, int base, int count) {
     int col = get_global_id(0);
-    if (col >= stride)
-        return;
-    int base = ROW * 4, count = meta[BatchSize] - base;
-    float acc[4] = {};
-    for (int b = 0; b < blocks; ++b) {
-        int sum[4] = {};
+    float acc[Rows] = {};
+#pragma unroll
+    for (int b = 0; b < Blocks; ++b) {
+        int sum[Rows] = {};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int w = q[(8 * b + j) * stride + col];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < Rows; ++r) {
                 int v = a[(base + r) * Q8WordsPerRow + b * 8 + j];
                 asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(sum[r]) : "r"(w), "r"(v));
             }
         }
 #pragma unroll
-        for (int r = 0; r < 4; ++r)
+        for (int r = 0; r < Rows; ++r)
             acc[r] += sum[r] * d[b * stride + col] * s[(base + r) * ScalesPerRow + b];
     }
 #pragma unroll
-    for (int r = 0; r < 4; ++r)
+    for (int r = 0; r < Rows; ++r)
         if (r < count)
             y[(base + r) * stride + col] = acc[r];
 }
+
+// Four streams per CTA, padding only the last tile. A tile with one stream,
+// as in single-prompt generation, skips the other three.
+template <int Blocks>
+DEVICE void gemm_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
+                        const int *meta, int stride) {
+    if (get_global_id(0) >= stride)
+        return;
+    int base = ROW * 4, count = meta[BatchSize] - base;
+    if (count == 1)
+        gemm_rows<Blocks, 1>(q, d, a, s, y, stride, base, count);
+    else
+        gemm_rows<Blocks, 4>(q, d, a, s, y, stride, base, count);
+}
+PROJECTION_KERNEL(gemm, 16)
+PROJECTION_KERNEL(gemm, 24)
 
 #if TENSOR
 #if ASYNC_LOAD
@@ -332,15 +355,8 @@ DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const floa
     }
 }
 
-// Engine::op picks the entry point by the number of 32-column blocks.
-#define TENSOR_KERNEL(blocks)                                                                      \
-    KERNEL void tensor##blocks(const int *__restrict__ q, const float *__restrict__ d,             \
-                               const int *__restrict__ a, const float *__restrict__ s,             \
-                               float *__restrict__ y, const int *__restrict__ meta, int stride) {  \
-        tensor_blocks<blocks>(q, d, a, s, y, meta, stride);                                        \
-    }
-TENSOR_KERNEL(16)
-TENSOR_KERNEL(24)
+PROJECTION_KERNEL(tensor, 16)
+PROJECTION_KERNEL(tensor, 24)
 
 #endif
 #if KV_INT8

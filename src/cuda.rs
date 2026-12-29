@@ -294,11 +294,15 @@ impl Engine {
     }
     fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
         let mut args = args.to_vec();
-        let (name, width, tile) = if name == "gemm" && self.tensor {
-            // Tensor kernels fix the number of 32-column blocks by name.
+        let (name, width, tile) = if name == "gemm" {
+            // Projection kernels fix the number of 32-column blocks by name.
             let blocks = args.remove(4);
-            let width = (args[6] as usize * 4).next_multiple_of(128);
-            (format!("tensor{blocks}"), width, 16)
+            if self.tensor {
+                let width = (args[6] as usize * 4).next_multiple_of(128);
+                (format!("tensor{blocks}"), width, 16)
+            } else {
+                (format!("gemm{blocks}"), width, tile)
+            }
         } else {
             (name.to_string(), width, tile)
         };
