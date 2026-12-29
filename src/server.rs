@@ -12,6 +12,10 @@ use std::{
     error::Error,
     io,
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -21,6 +25,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 
 const MODEL: &str = "falcon-h1-tiny-90m";
+const GPU_FAILED: &str = "The GPU failed; restart the server";
 type Events = mpsc::Sender<Result<Event, Infallible>>;
 struct Job {
     path: String,
@@ -36,13 +41,37 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+fn gpu_failed() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, GPU_FAILED)
+}
+
+#[derive(Clone)]
+struct App {
+    queue: mpsc::Sender<Job>,
+    // Set once the GPU engine has stopped for good.
+    failed: Arc<AtomicBool>,
+}
+
+async fn health(State(app): State<App>) -> Response {
+    if app.failed.load(Ordering::Relaxed) {
+        return gpu_failed();
+    }
+    Json(json!({"status":"ok"})).into_response()
+}
+
 async fn submit(
-    State(queue): State<mpsc::Sender<Job>>,
+    State(app): State<App>,
     OriginalUri(uri): OriginalUri,
     Json(body): Json<Value>,
 ) -> Response {
+    // A job that passes this check just before the failure is still answered:
+    // the inference loop refuses everything left in the queue.
+    if app.failed.load(Ordering::Relaxed) {
+        return gpu_failed();
+    }
     let (reply, rx) = oneshot::channel();
-    if queue
+    if app
+        .queue
         .try_send(Job {
             path: uri.path().into(),
             body,
@@ -241,6 +270,17 @@ impl<'a> Sequence<'a> {
         ended
     }
 
+    // Ends a request the engine can no longer compute. A stream has its status
+    // already, so it gets an error event instead of a finish reason.
+    fn fail(mut self) {
+        if let Some(tx) = &self.events {
+            let error = json!({"error":{"message":GPU_FAILED,"code":503}});
+            event(tx, error.to_string());
+        } else if let Some(reply) = self.reply.take() {
+            let _ = reply.send(gpu_failed());
+        }
+    }
+
     // Sends the waiting token. Returns false if the client no longer takes it.
     fn emit(&mut self, model: &Model, tok: &Tokenizer) -> bool {
         let Some(Output { token, end }) = self.output.take() else {
@@ -356,13 +396,18 @@ pub fn run(
         .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let (tx, mut rx) = mpsc::channel::<Job>(batch.max(128));
+    let failed = Arc::new(AtomicBool::new(false));
+    let state = App {
+        queue: tx,
+        failed: failed.clone(),
+    };
     let app=Router::new()
-        .route("/health",get(async ||Json(json!({"status":"ok"}))))
+        .route("/health",get(health))
         .route("/v1/models",get(async ||Json(json!({"object":"list","data":[{"id":MODEL,"object":"model","created":0,"owned_by":"local"}]}))))
         .route("/completion",post(submit))
         .route("/v1/completions",post(submit))
         .route("/v1/chat/completions",post(submit))
-        .layer(DefaultBodyLimit::max(256*1024)).with_state(tx);
+        .layer(DefaultBodyLimit::max(256*1024)).with_state(state);
     let backlog = batch.max(1024) as u32;
     let listener = runtime.block_on(async { listen(&args.server_ip, port, backlog) })?;
     eprintln!(
@@ -410,6 +455,10 @@ pub fn run(
             emit_all(&mut slots, &mut ended, model, tok);
             match submitted.and_then(|_| engine.collect()) {
                 Ok(tokens) => tokens,
+                Err(err) if engine.failed() => {
+                    eprintln!("GPU failed: {err}\nRefusing all requests; restart the server");
+                    break;
+                }
                 Err(err) => {
                     eprintln!("Batch failed: {err}");
                     slots.fill_with(|| None);
@@ -437,8 +486,75 @@ pub fn run(
             }
         }
     }
+    // The engine is not called again. The process stays up for /health, and the
+    // requests that were running, queued or about to be queued get an error.
+    if gpu.as_ref().is_some_and(crate::cuda::Engine::failed) {
+        failed.store(true, Ordering::Relaxed);
+        slots.into_iter().flatten().for_each(Sequence::fail);
+        while let Some(job) = rx.blocking_recv() {
+            let _ = job.reply.send(gpu_failed());
+        }
+    }
     runtime.block_on(server)??;
     Ok(())
+}
+
+// A running request as the inference loop holds it, without a model.
+#[cfg(test)]
+fn running(events: Option<Events>, reply: Option<oneshot::Sender<Response>>) -> Sequence<'static> {
+    Sequence {
+        ids: vec![0],
+        pos: 0,
+        limit: 1,
+        generated: 0,
+        cpu: None,
+        chat: false,
+        native: false,
+        request_id: String::new(),
+        created: 0,
+        events,
+        reply,
+        text: String::new(),
+        pending: vec![],
+        output: None,
+    }
+}
+
+#[test]
+fn gpu_failure() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (queue, mut jobs) = mpsc::channel(1);
+    let app = App {
+        queue,
+        failed: Arc::new(AtomicBool::new(false)),
+    };
+    let status = |response: Response| response.status();
+    assert_eq!(
+        status(runtime.block_on(health(State(app.clone())))),
+        StatusCode::OK
+    );
+    app.failed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        status(runtime.block_on(health(State(app.clone())))),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Refused without being queued.
+    let uri = OriginalUri("/completion".parse().unwrap());
+    let refused = runtime.block_on(submit(State(app), uri, Json(json!({}))));
+    assert_eq!(status(refused), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(jobs.try_recv().is_err());
+
+    // Running requests: a status for a waiting one, an error event in a stream.
+    let (reply, mut response) = oneshot::channel();
+    running(None, Some(reply)).fail();
+    assert_eq!(
+        status(response.try_recv().unwrap()),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (events, mut stream) = mpsc::channel(1);
+    running(Some(events), None).fail();
+    assert!(stream.try_recv().is_ok());
+    assert!(stream.try_recv().is_err());
 }
 
 #[test]

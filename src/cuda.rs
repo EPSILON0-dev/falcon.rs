@@ -19,6 +19,7 @@ type Result<T> = std::result::Result<T, String>;
 const OUT_OF_MEMORY: CuResult = 2;
 // The error of an allocation that does not fit, replaced by a report of the sizes.
 const NO_MEMORY: &str = "CUDA out of memory";
+const FAILED: &str = "The CUDA engine stopped after an earlier error";
 
 struct Driver {
     event_create: unsafe extern "C" fn(*mut Ctx, u32) -> CuResult,
@@ -426,6 +427,8 @@ pub struct Engine {
     graphs: Vec<(Shape, Ctx)>,
     // Tokens of the last submitted steps and whether they were sampled.
     submitted: (usize, bool),
+    // A driver error while running: the context is usually unusable after one.
+    failed: bool,
     // Steps replayed from a graph that an earlier call captured.
     #[cfg(test)]
     pub cached_steps: usize,
@@ -449,9 +452,7 @@ impl Drop for Engine {
         unsafe {
             let _ = (self.driver.ctx_set_current)(self.context);
             let _ = (self.driver.ctx_sync)();
-            for &(_, exec) in &self.graphs {
-                (self.driver.exec_destroy)(exec);
-            }
+            self.destroy_graphs();
             if !self.fence.is_null() {
                 (self.driver.event_destroy)(self.fence);
             }
@@ -744,6 +745,7 @@ impl Engine {
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
             submitted: (0, false),
+            failed: false,
             #[cfg(test)]
             cached_steps: 0,
             branch: ptr::null_mut(),
@@ -1158,21 +1160,46 @@ impl Engine {
         self.run_steps(rows, true, steps)?;
         self.collect()
     }
+    // Whether a GPU error has stopped the engine. A rejected call has not.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    fn destroy_graphs(&mut self) {
+        for (_, exec) in self.graphs.drain(..) {
+            unsafe {
+                (self.driver.exec_destroy)(exec);
+            }
+        }
+    }
+    // Every driver error while running is final.
+    fn stop_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.failed = true;
+            self.destroy_graphs();
+        }
+        result
+    }
     // Waits for the last submitted steps and returns a token per row and step,
-    // zeros if they did not sample.
+    // zeros if they did not sample. Kernel faults usually surface here.
     pub fn collect(&mut self) -> Result<Vec<i32>> {
+        if self.failed {
+            return Err(FAILED.into());
+        }
         let mut out = vec![0i32; self.submitted.0];
         if self.submitted.1 {
-            unsafe {
+            let copied = unsafe {
                 check(
                     (self.driver.ctx_set_current)(self.context),
                     "context selection",
-                )?;
-                check(
-                    (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
-                    "result download",
-                )?;
-            }
+                )
+                .and_then(|_| {
+                    check(
+                        (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
+                        "result download",
+                    )
+                })
+            };
+            self.stop_on_error(copied)?;
         }
         Ok(out)
     }
@@ -1183,6 +1210,9 @@ impl Engine {
         steps: usize,
     ) -> Result<()> {
         self.submitted = (0, false);
+        if self.failed {
+            return Err(FAILED.into());
+        }
         let mut meta = Vec::with_capacity(rows.len() * 5);
         let mut seen = vec![false; self.capacity];
         for &(slot, pos, id) in rows {
@@ -1200,6 +1230,17 @@ impl Engine {
         if rows.is_empty() {
             return Ok(());
         }
+        let launched = self.launch_steps(rows, &meta, sample, steps);
+        self.stop_on_error(launched)
+    }
+    // The part of run_steps that calls the driver, after the rows are checked.
+    fn launch_steps(
+        &mut self,
+        rows: &[(usize, usize, usize)],
+        meta: &[i32],
+        sample: bool,
+        steps: usize,
+    ) -> Result<()> {
         unsafe {
             check(
                 (self.driver.ctx_set_current)(self.context),
