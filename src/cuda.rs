@@ -245,6 +245,8 @@ pub struct Engine {
     bytes: usize,
     // The least recently used graph comes first.
     graphs: Vec<(Shape, Ctx)>,
+    // Tokens of the last submitted steps and whether they were sampled.
+    submitted: (usize, bool),
     // Steps replayed from a graph that an earlier call captured.
     #[cfg(test)]
     pub cached_steps: usize,
@@ -479,6 +481,7 @@ impl Engine {
         let tensor = major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
+            submitted: (0, false),
             #[cfg(test)]
             cached_steps: 0,
             branch: ptr::null_mut(),
@@ -763,6 +766,12 @@ impl Engine {
         Ok(out[0] as usize)
     }
     pub fn batch(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<Vec<i32>> {
+        self.submit(rows, sample)?;
+        self.collect()
+    }
+    // Queues one step and returns while the GPU runs it, so the host can work
+    // in the meantime. collect returns its tokens.
+    pub fn submit(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<()> {
         self.run_steps(rows, sample, 1)
     }
     // Fixed-workload decoding only. The caller deliberately continues past EOS.
@@ -774,14 +783,34 @@ impl Engine {
         if !(1..=64).contains(&steps) {
             return Err("Expected 1..64 decode steps".into());
         }
-        self.run_steps(rows, true, steps)
+        self.run_steps(rows, true, steps)?;
+        self.collect()
+    }
+    // Waits for the last submitted steps and returns a token per row and step,
+    // zeros if they did not sample.
+    pub fn collect(&mut self) -> Result<Vec<i32>> {
+        let mut out = vec![0i32; self.submitted.0];
+        if self.submitted.1 {
+            unsafe {
+                check(
+                    (self.driver.ctx_set_current)(self.context),
+                    "context selection",
+                )?;
+                check(
+                    (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
+                    "result download",
+                )?;
+            }
+        }
+        Ok(out)
     }
     fn run_steps(
         &mut self,
         rows: &[(usize, usize, usize)],
         sample: bool,
         steps: usize,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<()> {
+        self.submitted = (0, false);
         let mut meta = Vec::with_capacity(rows.len() * 5);
         let mut seen = vec![false; self.capacity];
         for &(slot, pos, id) in rows {
@@ -797,7 +826,7 @@ impl Engine {
         }
         meta.resize(rows.len() * 5, 0);
         if rows.is_empty() {
-            return Ok(vec![]);
+            return Ok(());
         }
         unsafe {
             check(
@@ -923,14 +952,8 @@ impl Engine {
             if cached.is_some() {
                 self.cached_steps += steps;
             }
-            let mut out = vec![0i32; rows.len() * steps];
-            if sample {
-                check(
-                    (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
-                    "result download",
-                )?;
-            }
-            Ok(out)
+            self.submitted = (rows.len() * steps, sample);
+            Ok(())
         }
     }
 }

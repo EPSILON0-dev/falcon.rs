@@ -111,6 +111,13 @@ fn event(tx: &Events, data: String) -> bool {
     tx.try_send(Ok(Event::default().data(data))).is_ok()
 }
 
+// A sampled token waiting to be sent. A stop token is not part of the text and
+// is None; end is the finish reason of a sequence's last one.
+struct Output {
+    token: Option<usize>,
+    end: Option<&'static str>,
+}
+
 struct Sequence<'a> {
     ids: Vec<usize>,
     pos: usize,
@@ -125,6 +132,7 @@ struct Sequence<'a> {
     reply: Option<oneshot::Sender<Response>>,
     text: String,
     pending: Vec<u8>,
+    output: Option<Output>,
 }
 
 impl<'a> Sequence<'a> {
@@ -163,6 +171,7 @@ impl<'a> Sequence<'a> {
             reply: Some(reply),
             text: String::new(),
             pending: vec![],
+            output: None,
         };
         if stream {
             let (tx, rx) = mpsc::channel(limit + 4);
@@ -202,27 +211,46 @@ impl<'a> Sequence<'a> {
         self.pos + 1 == self.ids.len()
     }
 
-    // Returns true when the scheduler can recycle this slot.
-    fn advance(&mut self, id: usize, model: &Model, tok: &Tokenizer) -> bool {
+    // What the next step depends on. Returns true when the sequence has ended
+    // and its slot can be recycled; emit sends the token later.
+    fn advance(&mut self, id: usize) -> bool {
         self.pos += 1;
         if self.pos < self.ids.len() {
             return false;
         }
-        let (chat, native) = (self.chat, self.native);
-        let stream = self.events.is_some();
-        let count = self.ids.len() - self.generated;
-        let mut reason = "length";
-        let stop = matches!(id, 11 | 16 | 228);
-        if stop {
-            reason = "stop";
+        let output = if matches!(id, 11 | 16 | 228) {
+            Output {
+                token: None,
+                end: Some("stop"),
+            }
         } else {
             self.generated += 1;
             self.ids.push(id);
+            Output {
+                token: Some(id),
+                end: (self.generated == self.limit).then_some("length"),
+            }
+        };
+        let ended = output.end.is_some();
+        self.output = Some(output);
+        ended
+    }
+
+    // Sends the waiting token. Returns false if the client no longer takes it.
+    fn emit(&mut self, model: &Model, tok: &Tokenizer) -> bool {
+        let Some(Output { token, end }) = self.output.take() else {
+            return true;
+        };
+        let (chat, native) = (self.chat, self.native);
+        let stream = self.events.is_some();
+        let count = self.ids.len() - self.generated;
+        if let Some(id) = token {
             self.pending.extend(tok.decode(&model.tokens[id]));
-            if self.generated < self.limit
+            // Wait for the rest of a split character.
+            if end.is_none()
                 && std::str::from_utf8(&self.pending).is_err_and(|e| e.error_len().is_none())
             {
-                return false;
+                return true;
             }
         }
         let piece = String::from_utf8_lossy(&self.pending);
@@ -236,7 +264,7 @@ impl<'a> Sequence<'a> {
                     self.envelope(json!({"index":0,"text":piece,"finish_reason":null}))
                 };
                 if !event(tx, chunk.to_string()) {
-                    return true;
+                    return false;
                 }
             } else {
                 self.text.push_str(&piece);
@@ -244,9 +272,9 @@ impl<'a> Sequence<'a> {
         }
         self.pending.clear();
 
-        if !stop && self.generated < self.limit {
-            return false;
-        }
+        let Some(reason) = end else {
+            return true;
+        };
         let generated = self.generated;
         let text = &self.text;
         let mut result = if native {
@@ -279,6 +307,24 @@ impl<'a> Sequence<'a> {
         true
     }
 }
+
+// Send the tokens of the last step: those of ended sequences, then the rest.
+fn emit_all(
+    slots: &mut [Option<Sequence>],
+    ended: &mut Vec<Sequence>,
+    model: &Model,
+    tok: &Tokenizer,
+) {
+    for mut seq in ended.drain(..) {
+        seq.emit(model, tok);
+    }
+    for slot in slots {
+        if slot.as_mut().is_some_and(|seq| !seq.emit(model, tok)) {
+            *slot = None;
+        }
+    }
+}
+
 pub fn run(
     model: &Model,
     tok: &Tokenizer,
@@ -312,6 +358,8 @@ pub fn run(
     let server = runtime.spawn(async move { axum::serve(listener, app).await });
 
     let mut slots: Vec<Option<Sequence>> = (0..batch).map(|_| None).collect();
+    // Sequences that have left their slot with a token still to send.
+    let mut ended = Vec::new();
     loop {
         for slot in &mut slots {
             if slot.as_ref().is_some_and(Sequence::cancelled) {
@@ -319,6 +367,7 @@ pub fn run(
             }
         }
         if slots.iter().all(Option::is_none) {
+            emit_all(&mut slots, &mut ended, model, tok);
             let Some(job) = rx.blocking_recv() else {
                 break;
             };
@@ -342,7 +391,10 @@ pub fn run(
             }
         }
         let output = if let Some(engine) = &mut gpu {
-            match engine.batch(&rows, sample) {
+            // The GPU computes this step while the last one's tokens are sent.
+            let submitted = engine.submit(&rows, sample);
+            emit_all(&mut slots, &mut ended, model, tok);
+            match submitted.and_then(|_| engine.collect()) {
                 Ok(tokens) => tokens,
                 Err(err) => {
                     eprintln!("Batch failed: {err}");
@@ -351,17 +403,23 @@ pub fn run(
                 }
             }
         } else {
+            emit_all(&mut slots, &mut ended, model, tok);
             rows.iter()
-                .map(|&(i, _, id)| {
-                    let seq = slots[i].as_mut().unwrap();
-                    let sample = seq.sampling();
-                    seq.cpu.as_mut().unwrap().step(id, sample) as i32
+                .map(|&(i, _, id)| match &mut slots[i] {
+                    Some(seq) => {
+                        let sample = seq.sampling();
+                        seq.cpu.as_mut().unwrap().step(id, sample) as i32
+                    }
+                    None => 0,
                 })
                 .collect()
         };
         for ((i, _, _), id) in rows.into_iter().zip(output) {
-            if slots[i].as_mut().unwrap().advance(id as usize, model, tok) {
-                slots[i] = None;
+            // A slot is empty if its client left while the step ran.
+            if let Some(seq) = &mut slots[i]
+                && seq.advance(id as usize)
+            {
+                ended.extend(slots[i].take());
             }
         }
     }
