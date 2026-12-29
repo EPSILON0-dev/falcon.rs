@@ -186,8 +186,9 @@ DEVICE void store_activation(float v, int i, char *out, float *scales) {
 // One CTA per sequence. Apply pending residuals before normalization.
 // Each thread reads x once, keeps its values and weights in registers and stages
 // x in shared memory, where one warp sums the squares in a fixed FP32 order.
-KERNEL void norm_pack(float *x, const float *w, const float *left, const float *right, int mode,
-                      char *out, float *scales) {
+KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
+                      const float *__restrict__ left, const float *__restrict__ right, int mode,
+                      char *__restrict__ out, float *__restrict__ scales) {
     constexpr int Threads = 128, PerThread = ModelWidth / Threads;
     __attribute__((shared)) static float staged[ModelWidth];
     __attribute__((shared)) static float inv;
@@ -602,7 +603,8 @@ KERNEL void swiglu(const float *__restrict__ up, const float *__restrict__ gate,
 // Rows are 16-byte aligned, so each thread loads four neighbouring logits at once.
 // NaN never wins; a row holding only NaN selects index 0.
 typedef float LogitBlock __attribute__((ext_vector_type(4)));
-KERNEL void greedy(const float *logits, int *result, int *meta) {
+KERNEL void greedy(const float *__restrict__ logits, int *__restrict__ result,
+                   int *__restrict__ meta) {
     constexpr int Lanes = sizeof(LogitBlock) / sizeof(float), Stride = 128 * Lanes;
     logits += ROW * VocabSize;
     int lane = reg_tid_x(), best = 0;
