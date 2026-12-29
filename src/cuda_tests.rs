@@ -555,7 +555,7 @@ fn cpu_logits() {
             .map(|ids| {
                 let weights = &model.weights;
                 scope.spawn(move || {
-                    let mut engine = cpu::Engine::with_format(weights, None);
+                    let mut engine = cpu::Engine::with_format(weights, Some(cli::Format::Fp16));
                     let mut out = Vec::new();
                     for &id in &ids[..CPU_POSITIONS] {
                         engine.step(id, true);
