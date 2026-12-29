@@ -218,6 +218,16 @@ DEVICE size_t activation_scale(size_t row, int i) {
 #endif
 }
 
+#if MX_IN || MX_OUT
+// MXFP8 keeps activation_byte for its e4m3 bytes. Its scale bytes are
+// [four blocks][row % 8][row / 8][block % 4] per 16 rows: a word holds four
+// blocks of a row, and a warp loads the words of its 16 rows from 64 bytes.
+DEVICE size_t activation_scale_byte(size_t row, int i) {
+    return row / TileRows * TileRows * ScalesPerRow + i / 128 * 4 * TileRows + row % 8 * 8 +
+           row % TileRows / 8 * 4 + i / 32 % 4;
+}
+#endif
+
 // Each aligned warp owns one complete Q8 block. Channel i belongs to the row of
 // the block unless the caller, whose blocks cover several rows, says otherwise.
 DEVICE void store_activation(float v, int i, char *out, float *scales, size_t row = ROW) {
@@ -240,10 +250,10 @@ DEVICE void store_activation(float v, int i, char *out, float *scales, size_t ro
     float inverse; // 2^(127 - sf)
     asm("mov.b32 %0, %1;" : "=f"(inverse) : "r"((254 - sf) << 23));
     if (!(i % 32))
-        ((unsigned char *)scales)[row * ScalesPerRow + i / 32] = sf;
+        ((unsigned char *)scales)[activation_scale_byte(row, i)] = sf;
     unsigned short pair;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(pair) : "f"(v * inverse));
-    out[row * ActivationStride + i] = (char)pair;
+    out[activation_byte(row, i)] = (char)pair;
 #else
     float scale = peak / 127.f;
     if (!(i % 32))
@@ -429,7 +439,7 @@ typedef float Scales __attribute__((ext_vector_type(2)));
         ".f32.e4m3.e4m3.f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "         \
         "%10, {" #Byte ",0}, %11, {" #Byte ",0};"                                                  \
         : "+f"(z[0]), "+f"(z[1]), "+f"(z[2]), "+f"(z[3])                                           \
-        : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[4]), "r"(x[8 * Q8WordsPerRow + 4]),          \
+        : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[32]), "r"(x[8 * Q8WordsPerRow + 32]),        \
           "r"(w[0]), "r"(w[32]), "r"(sa), "r"(sb))
 #endif
 // A warp multiplies 16 streams by 8 output channels, applying both
@@ -462,12 +472,14 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
     // The scale bytes of four blocks share a word, per activation row and per
     // weight column.
     static_assert(Blocks % 4 == 0, "scale words cover four blocks");
-    int scaleRow = row + rowInHalf + (columnPair & 1) * 8;
+    // The word of activation_scale_byte: lanes 4g and 4g + 1 get rows g and g + 8.
+    const unsigned *rowScales =
+        (const unsigned *)s + row * (ScalesPerRow / 4) + 2 * rowInHalf + (columnPair & 1);
 #pragma unroll
     for (int b = 0; b < Blocks; ++b) {
-        const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
+        const int *x = a + row * Q8WordsPerRow + b * 64 + lane;
         const int *w = q + (b * stride + col) * 8 + lane;
-        unsigned sa = ((const unsigned *)s)[scaleRow * (ScalesPerRow / 4) + b / 4];
+        unsigned sa = rowScales[b / 4 * TileRows];
         unsigned sb = ((const unsigned *)d)[b / 4 * stride + col + rowInHalf];
         // Accumulating in the instruction (z as the next block's input) makes
         // the driver issue one block's loads at a time: 40 registers instead of
