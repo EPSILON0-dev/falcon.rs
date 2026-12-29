@@ -136,6 +136,24 @@ enum MetaField { Token, Position, Slot, BatchSize, MetaWidth };
 #define HEAD_WORDS (KV_INT8 ? HeadWidth / 2 + 1 : HeadWidth)
 #define KV_STRIDE (2 * HEAD_WORDS)
 #define KV_OFFSET ((size_t)meta[Slot] * CONTEXT * KV_STRIDE)
+#if KV_INT8
+// An INT8 head is 64 signed bytes and a half scale. Positions are numbered
+// slot * CONTEXT + position over all slots and grouped in blocks. A block holds
+// the codes of its positions, one head after the other, then their scales in the
+// same order. So codes are 16-byte aligned for any CONTEXT, a position takes
+// KV_STRIDE half words and a CTA reads whole 1 KiB runs of its own head's codes.
+// Alternating the heads by position was 14% slower at long context.
+constexpr int KvBlock = 16; // Engine::setup rounds the cache up to whole blocks
+constexpr int KvCodes = HeadWidth / 2; // half words of codes per head
+constexpr int KvBlockWords = KvBlock * KV_STRIDE;
+DEVICE size_t kv_codes(size_t position, int group) {
+    return position / KvBlock * KvBlockWords + (group * KvBlock + position % KvBlock) * KvCodes;
+}
+DEVICE size_t kv_scale(size_t position, int group) {
+    return position / KvBlock * KvBlockWords + KvBlock * KvHeads * KvCodes + group * KvBlock +
+           position % KvBlock;
+}
+#endif
 
 DEVICE float silu(float x) {
     return x / (1.f + exp(-x));
@@ -171,6 +189,27 @@ KERNEL void embed(const int *__restrict__ meta, const char *__restrict__ q,
     do_embed(ROW, get_global_id(0), meta, q, d, x);
 }
 
+// Where the Q8 byte and the block scale of a row's channel go. For the tensor
+// core 8 rows share a tile per block, [half of the block][row][16 bytes], so
+// that the lanes of a warp load an mma operand from 128 consecutive bytes, not
+// from 8 rows 768 bytes apart. Scales are [block][row % 8][row / 8] per 16 rows,
+// the pair that a lane needs for its two rows.
+DEVICE size_t activation_byte(size_t row, int i) {
+#if TENSOR
+    return row / 8 * 8 * ActivationStride + i / 32 * 256 + i % 32 / 16 * 128 + row % 8 * 16 + i % 16;
+#else
+    return row * ActivationStride + i;
+#endif
+}
+DEVICE size_t activation_scale(size_t row, int i) {
+#if TENSOR
+    return row / TileRows * TileRows * ScalesPerRow + i / 32 * TileRows + row % 8 * 2 +
+           row % TileRows / 8;
+#else
+    return row * ScalesPerRow + i / 32;
+#endif
+}
+
 // Each aligned warp owns one complete Q8 block. Channel i belongs to the row of
 // the block unless the caller, whose blocks cover several rows, says otherwise.
 DEVICE void store_activation(float v, int i, char *out, float *scales, size_t row = ROW) {
@@ -185,8 +224,8 @@ DEVICE void store_activation(float v, int i, char *out, float *scales, size_t ro
     }
     float scale = peak / 127.f;
     if (!(i % 32))
-        scales[row * ScalesPerRow + i / 32] = scale;
-    out[row * ActivationStride + i] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
+        scales[activation_scale(row, i)] = scale;
+    out[activation_byte(row, i)] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
 #endif
 }
 
@@ -356,6 +395,8 @@ DEVICE void stage(int *dst, const int *src, int lane) {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 #endif
+// The scales of a lane's two rows, loaded together.
+typedef float Scales __attribute__((ext_vector_type(2)));
 // A warp multiplies 16 streams by 8 output channels, applying both
 // FP32 scales after each 32-element integer dot product.
 // Blocks is a constant so that the loop unrolls fully. Its loads can then
@@ -385,7 +426,9 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
 #else
 #pragma unroll
     for (int b = 0; b < Blocks; ++b) {
-        const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
+        // The tiles of activation_byte: eight rows below follow 8 rows later,
+        // the second half of the block 32 words later.
+        const int *x = a + row * Q8WordsPerRow + b * 64 + lane;
 #if ASYNC_LOAD
         if (b + 1 < Blocks)
             stage(buf[(b + 1) % 2], q + ((b + 1) * stride + col) * 8, lane);
@@ -402,12 +445,12 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
         asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
-            : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[4]), "r"(x[8 * Q8WordsPerRow + 4]),
+            : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[32]), "r"(x[8 * Q8WordsPerRow + 32]),
               "r"(w[0]), "r"(w[32]));
+        Scales rows = *(const Scales *)(s + row * ScalesPerRow + b * TileRows + 2 * rowInHalf);
 #pragma unroll
         for (int i = 0; i < 4; i++)
-            acc[i] += z[i] * d[b * stride + col + 2 * columnPair + i % 2] *
-                      s[(row + rowInHalf + i / 2 * 8) * ScalesPerRow + b];
+            acc[i] += z[i] * d[b * stride + col + 2 * columnPair + i % 2] * rows[i / 2];
     }
 #endif
 }
@@ -474,30 +517,22 @@ KERNEL void tensor_swiglu16(const int *__restrict__ q, const float *__restrict__
 
 #endif
 #if KV_INT8
-// Each head occupies 33 half words: 64 signed bytes followed by a half scale.
-// One work item owns the head, so publishing the scale needs no barrier.
-DEVICE void pack_head(half *dst, const float *x) {
-    float peak = 0;
-    for (int i = 0; i < HeadWidth; ++i)
-        peak = fmax(peak, fabs(x[i]));
-    float scale = peak / 127.f;
-    vstore_half(scale, 32, dst);
-    float denom = scale == 0 ? 1.f : scale;
-    for (int i = 0; i < HeadWidth; ++i)
-        ((char *)dst)[i] = convert_char_sat(round(x[i] / denom));
-}
-DEVICE void cache_heads(half *keys, half *values, const float *k, const float *v,
-                        const float *table) {
-    float rotated[HeadWidth], value[HeadWidth];
-    for (int i = 0; i < 32; ++i) {
-        float c = table[i], s = table[i + 32];
-        rotated[i] = k[i] * c - k[i + 32] * s;
-        rotated[i + 32] = k[i] * s + k[i + 32] * c;
+// One warp quantizes one head: lane l holds channels l and l + 32.
+DEVICE void pack_head(half *cache, size_t position, int group, float lo, float hi) {
+    int lane = reg_tid_x() % 32;
+    float peak = fmax(fmax(0.f, fabs(lo)), fabs(hi));
+    for (int mask = 16; mask; mask /= 2) {
+        float other;
+        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(other) : "f"(peak), "r"(mask));
+        peak = fmax(peak, other);
     }
-    for (int i = 0; i < HeadWidth; ++i)
-        value[i] = v[i];
-    pack_head(keys, rotated);
-    pack_head(values, value);
+    float scale = peak / 127.f;
+    if (!lane)
+        vstore_half(scale, kv_scale(position, group), cache);
+    float denom = scale == 0 ? 1.f : scale;
+    char *codes = (char *)(cache + kv_codes(position, group));
+    codes[lane] = convert_char_sat(round(lo / denom));
+    codes[lane + 32] = convert_char_sat(round(hi / denom));
 }
 #endif
 
@@ -508,18 +543,26 @@ KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta
     q += ROW * ProjectionStride;
     k += ROW * ProjectionStride;
     v += ROW * ProjectionStride;
+#if !KV_INT8
     keys += KV_OFFSET;
     values += KV_OFFSET;
+#endif
     int i = get_global_id(0), j = i / 32 * HeadWidth + i % 32, pos = meta[Position];
     float c = table[pos * HeadWidth + i % 32], s = table[pos * HeadWidth + 32 + i % 32];
     float a = q[j], b = q[j + 32];
     q[j] = a * c - b * s;
     q[j + 32] = a * s + b * c;
 #if KV_INT8
-    if (i < 2) {
-        int p = pos * KV_STRIDE + i * HEAD_WORDS;
-        cache_heads(keys + p, values + p, k + i * HeadWidth, v + i * HeadWidth,
-                    table + pos * HeadWidth);
+    // Four warps: the rotated keys of both heads, then their values.
+    if (i < 2 * KvHeads * WarpSize) {
+        int warp = i / WarpSize, group = warp % KvHeads, lane = i % WarpSize;
+        size_t position = (size_t)meta[Slot] * CONTEXT + pos;
+        const float *x = (warp < KvHeads ? k : v) + group * HeadWidth;
+        float lo = x[lane], hi = x[lane + 32];
+        if (warp < KvHeads)
+            pack_head(keys, position, group, lo * c - hi * s, lo * s + hi * c);
+        else
+            pack_head(values, position, group, lo, hi);
     }
 #else
     if (i < HeadWidth) {
@@ -540,14 +583,16 @@ static_assert(Tile == QueriesPerKv * WarpSize, "one thread per position, one war
 
 // A CTA serves the query heads that share one cached head. It loads that head for
 // one position per thread, as vectors issued together so that they overlap.
-#if KV_INT8
-typedef half Chunk;
-constexpr int Chunks = HEAD_WORDS; // 64 signed bytes, then their half scale
-#else
 // Read from and written over half memory, hence may_alias.
 typedef unsigned Chunk __attribute__((ext_vector_type(4), may_alias));
-constexpr int Chunks = HeadWidth / 8;
+constexpr int Chunks = HeadWidth / (KV_INT8 ? 16 : 8);
+// A cached head of one position, as loaded.
+struct Head {
+    Chunk x[Chunks];
+#if KV_INT8
+    half scale;
 #endif
+};
 // A view of four neighbouring floats of TileMemory.q, hence may_alias.
 typedef float Float4 __attribute__((ext_vector_type(4), may_alias));
 
@@ -557,11 +602,9 @@ struct TileMemory {
     __attribute__((aligned(16))) float q[HeadWidth][QueriesPerKv];
     float scores[QueriesPerKv][Tile];
     // Values as cached: two signed bytes in each half, or two halves in each word.
-#if KV_INT8
-    half values[Tile][HeadWidth / 2];
-    float scales[Tile];
-#else
     Chunk values[Tile][Chunks];
+#if KV_INT8
+    float scales[Tile];
 #endif
 };
 
@@ -575,10 +618,23 @@ DEVICE Partial no_positions() {
     return {-__builtin_inff(), 0.f, {0.f, 0.f}};
 }
 
-DEVICE void load_head(Chunk (&x)[Chunks], const half *src) {
+// For INT8, cache is the whole buffer and position counts over all slots. For
+// FP16, cache starts at the head of the slot's first position.
+#if KV_INT8
+typedef size_t KvPosition;
+#else
+typedef int KvPosition;
+#endif
+DEVICE void load_head(Head &head, const half *cache, KvPosition position, int group) {
+#if KV_INT8
+    const half *src = cache + kv_codes(position, group);
+    head.scale = cache[kv_scale(position, group)];
+#else
+    const half *src = cache + position * KV_STRIDE;
+#endif
 #pragma unroll
     for (int j = 0; j < Chunks; ++j)
-        x[j] = ((const Chunk *)src)[j];
+        head.x[j] = ((const Chunk *)src)[j];
 }
 
 DEVICE float from_half(unsigned short bits) {
@@ -588,6 +644,11 @@ DEVICE float from_half(unsigned short bits) {
 }
 
 #if KV_INT8
+// The two bytes of channels 2j and 2j + 1.
+DEVICE half pair_bits(const Chunk (&x)[Chunks], int j) {
+    return x[j / 8][j / 2 % 4] >> (j % 2 * 16);
+}
+
 DEVICE void byte_pair(half bits, float scale, float &even, float &odd) {
     even = (signed char)(bits & 255) * scale;
     odd = (signed char)(bits >> 8) * scale;
@@ -595,32 +656,28 @@ DEVICE void byte_pair(half bits, float scale, float &even, float &odd) {
 #endif
 
 // Channels 2j and 2j + 1 of a loaded head.
-DEVICE void head_pair(const Chunk (&x)[Chunks], int j, float &even, float &odd) {
+DEVICE void head_pair(const Head &head, int j, float &even, float &odd) {
 #if KV_INT8
-    byte_pair(x[j], from_half(x[HeadWidth / 2]), even, odd);
+    byte_pair(pair_bits(head.x, j), from_half(head.scale), even, odd);
 #else
-    unsigned bits = x[j / 4][j % 4];
+    unsigned bits = head.x[j / 4][j % 4];
     even = from_half(bits);
     odd = from_half(bits >> 16);
 #endif
 }
 
-DEVICE void stage_values(TileMemory &m, int t, const Chunk (&x)[Chunks]) {
-#if KV_INT8
-#pragma unroll
-    for (int j = 0; j < HeadWidth / 2; ++j)
-        m.values[t][j] = x[j];
-    m.scales[t] = from_half(x[HeadWidth / 2]);
-#else
+DEVICE void stage_values(TileMemory &m, int t, const Head &head) {
 #pragma unroll
     for (int j = 0; j < Chunks; ++j)
-        m.values[t][j] = x[j];
+        m.values[t][j] = head.x[j];
+#if KV_INT8
+    m.scales[t] = from_half(head.scale);
 #endif
 }
 
 DEVICE void staged_pair(const TileMemory &m, int t, int j, float &even, float &odd) {
 #if KV_INT8
-    byte_pair(m.values[t][j], m.scales[t], even, odd);
+    byte_pair(pair_bits(m.values[t], j), m.scales[t], even, odd);
 #else
     unsigned bits = m.values[t][j / 4][j % 4];
     even = from_half(bits);
@@ -629,7 +686,7 @@ DEVICE void staged_pair(const TileMemory &m, int t, int j, float &even, float &o
 }
 
 // Score one position against the four query heads.
-DEVICE void score_position(TileMemory &m, int t, const Chunk (&key)[Chunks]) {
+DEVICE void score_position(TileMemory &m, int t, const Head &key) {
     float dot[QueriesPerKv] = {};
 #pragma unroll
     for (int j = 0; j < HeadWidth / 2; ++j) {
@@ -786,8 +843,13 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
             return;
         partials = partials_of(partials, head + warp);
     }
+#if KV_INT8
+    KvPosition start = (size_t)meta[Slot] * CONTEXT;
+#else
+    KvPosition start = 0;
     keys += KV_OFFSET + group * HEAD_WORDS;
     values += KV_OFFSET + group * HEAD_WORDS;
+#endif
     q += ROW * ProjectionStride + head * HeadWidth;
     if (Rotate) {
         const float *angle = rope.table + (n - 1) * HeadWidth;
@@ -800,12 +862,22 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
         if (last * Tile >= n) {
             const float *k = rope.k + ROW * ProjectionStride + group * HeadWidth;
             const float *v = rope.v + ROW * ProjectionStride + group * HeadWidth;
+#if KV_INT8
+            // As in rotary: warp 0 packs the rotated key, warp 1 the value.
+            if (t < 2 * WarpSize) {
+                int lane = t % WarpSize;
+                float c = angle[lane], s = angle[lane + 32];
+                const float *x = t < WarpSize ? k : v;
+                float lo = x[lane], hi = x[lane + 32];
+                size_t position = start + n - 1;
+                if (t < WarpSize)
+                    pack_head((half *)keys, position, group, lo * c - hi * s, lo * s + hi * c);
+                else
+                    pack_head((half *)values, position, group, lo, hi);
+            }
+#else
             half *key = (half *)keys + (n - 1) * KV_STRIDE;
             half *value = (half *)values + (n - 1) * KV_STRIDE;
-#if KV_INT8
-            if (!t)
-                cache_heads(key, value, k, v, angle);
-#else
             if (t < 32) {
                 float c = angle[t], s = angle[t + 32];
                 vstore_half(k[t] * c - k[t + 32] * s, t, key);
@@ -822,11 +894,11 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
     // Also makes the cached key and value visible to the thread that loads them.
     asm volatile("bar.sync 0;" ::: "memory");
 
-    Chunk key[Chunks], value[Chunks];
+    Head key, value;
     int position = first * Tile + t;
     if (position < n) {
-        load_head(key, keys + position * KV_STRIDE);
-        load_head(value, values + position * KV_STRIDE);
+        load_head(key, keys, start + position, group);
+        load_head(value, values, start + position, group);
     }
     Partial all = no_positions();
     for (int tile = first; tile < last; ++tile) {
@@ -837,8 +909,8 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
         }
         position += Tile;
         if (tile + 1 < last && position < n) {
-            load_head(key, keys + position * KV_STRIDE);
-            load_head(value, values + position * KV_STRIDE);
+            load_head(key, keys, start + position, group);
+            load_head(value, values, start + position, group);
         }
         asm volatile("bar.sync 0;" ::: "memory");
         Partial part = reduce_tile(memory, warp, count);

@@ -111,7 +111,9 @@ class Kernels:
 
     def __init__(self, path, arch, context, int8):
         with open(path) as file:
-            self.has_rope = "void attention_rope(" in file.read()
+            source = file.read()
+        self.has_rope = "void attention_rope(" in source
+        self.blocked = int8 and "kv_codes(" in source  # the INT8 cache layout in blocks
         self.context = context
         self.module = C.c_void_p()
         call("cuModuleLoadData", C.byref(self.module), compile_kernel(path, arch, context, int8))
@@ -152,6 +154,16 @@ class Kernels:
         self.launch("rotary", 2, rows, self.table, self.meta, self.q, self.k, self.v, self.keys, self.values)
         return self.q.get(rows, self.q_stride)[:, :q.shape[1]].reshape(rows, HEADS, HEAD)
 
+    def entry(self, index):
+        """The (offset, size) byte ranges of one position of a cache."""
+        if not self.blocked:
+            return [(index * self.kv_stride * 2, self.kv_stride * 2)]
+        # Blocks of 16 positions: the codes by head, then the scales by head.
+        block, i = divmod(index, 16)
+        base = block * 16 * self.kv_stride * 2
+        return [(base + (g * 16 + i) * 64, 64) for g in range(2)] + [
+            (base + 16 * 128 + (g * 16 + i) * 2, 2) for g in range(2)]
+
     def rope_attention(self, slots, positions, q, splits):
         """attention_rope after a rotary of the same rows, k and v: it gets q
         unrotated and has to write the current K/V itself."""
@@ -160,10 +172,10 @@ class Kernels:
         padded[:, :q.shape[1]] = q
         self.q.put(padded)
         for slot, position in zip(slots, positions):
-            offset = (slot * self.context + position) * self.kv_stride * 2
             for buffer in [self.keys, self.values]:
-                call("cuMemsetD8_v2", C.c_uint64(buffer.address.value + offset), 0xFF,
-                     C.c_size_t(self.kv_stride * 2))
+                for offset, size in self.entry(slot * self.context + position):
+                    call("cuMemsetD8_v2", C.c_uint64(buffer.address.value + offset), 0xFF,
+                         C.c_size_t(size))
         self.out.fill(0xFF)
         self.partials.fill(0xFF)
         if not splits:

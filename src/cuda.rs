@@ -199,15 +199,18 @@ struct Split {
 // The single attention kernel runs one block per (row, KV head), and a block
 // walks its tiles one after another, so few rows leave the GPU waiting on memory.
 // Split-K spreads the tiles over `splits` blocks, up to one per tile of the
-// longest row and about 1024 blocks in all. With 256 rows every SM already has
-// six blocks and splitting did not pay (tuned on an RTX 5080, 84 SMs). Powers of
-// two keep the splits, and with them the captured graph, stable as rows grow.
-fn attention_splits(rows: usize, longest: usize) -> usize {
-    if rows >= 256 {
+// longest row, with a limit on the blocks in all (tuned on an RTX 5080, 84 SMs).
+// FP16: about 1024; with 256 rows every SM already has six blocks and splitting
+// did not pay. INT8 blocks hold less in registers and kept gaining up to about
+// 8192, also with 256 rows. Powers of two keep the splits, and with them the
+// captured graph, stable as rows grow.
+fn attention_splits(rows: usize, longest: usize, int8: bool) -> usize {
+    let (blocks, most_rows) = if int8 { (8192, 256) } else { (1024, 255) };
+    if rows > most_rows {
         return 1;
     }
     let tiles = longest.div_ceil(ATTENTION_TILE).next_power_of_two();
-    tiles.min(1 << (1024 / (2 * rows)).ilog2())
+    tiles.min(1 << (blocks / (2 * rows)).ilog2())
 }
 
 // The matrix whose rows are those of the parts, one after another.
@@ -263,6 +266,7 @@ pub struct Engine {
     result: DevicePtr,
     capacity: usize,
     context_len: usize,
+    kv_int8: bool,
     pos: usize,
 }
 
@@ -525,6 +529,7 @@ impl Engine {
             result: 0,
             capacity,
             context_len: args.context_length as usize,
+            kv_int8: args.kv_cache_format == Some(crate::cli::Format::Int8),
             pos: 0,
         };
         let int8 = args.kv_cache_format == Some(crate::cli::Format::Int8);
@@ -724,9 +729,15 @@ impl Engine {
                     .map(|name| weight(&format!("{name}.weight"))),
             );
             proj!(&fused, PROJECTION_WIDTH, 512, projected, a, s);
-            let kv_words = context * if int8 { 66 } else { 128 };
-            let keys = self.alloc(kv_words * c * 2, None)?;
-            let values = self.alloc(kv_words * c * 2, None)?;
+            // Both heads of a position. INT8 heads are 64 bytes and a half
+            // scale, kept in blocks of 16 positions (KvBlock in falcon.cu).
+            let kv_bytes = if int8 {
+                (c * context).next_multiple_of(16) * 132
+            } else {
+                c * context * 256
+            };
+            let keys = self.alloc(kv_bytes, None)?;
+            let values = self.alloc(kv_bytes, None)?;
             // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
             if self.tensor {
@@ -885,7 +896,7 @@ impl Engine {
             // A graph fixes the grids, so the split count is fixed for the
             // whole chunk and is part of the cache key.
             let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
-            let splits = attention_splits(rows.len(), longest);
+            let splits = attention_splits(rows.len(), longest, self.kv_int8);
             let shape = (sample, rows.len(), splits);
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
