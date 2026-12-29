@@ -174,7 +174,8 @@ KERNEL void embed(const int *__restrict__ meta, const char *__restrict__ q,
 // Where the Q8 byte and the block scale of a row's channel go. For the tensor
 // core 8 rows share a tile per block, [half of the block][row][16 bytes], so
 // that the lanes of a warp load an mma operand from 128 consecutive bytes, not
-// from 8 rows 768 bytes apart. Scales are [block][row] per 16 rows.
+// from 8 rows 768 bytes apart. Scales are [block][row % 8][row / 8] per 16 rows,
+// the pair that a lane needs for its two rows.
 DEVICE size_t activation_byte(size_t row, int i) {
 #if TENSOR
     return row / 8 * 8 * ActivationStride + i / 32 * 256 + i % 32 / 16 * 128 + row % 8 * 16 + i % 16;
@@ -184,7 +185,8 @@ DEVICE size_t activation_byte(size_t row, int i) {
 }
 DEVICE size_t activation_scale(size_t row, int i) {
 #if TENSOR
-    return row / TileRows * TileRows * ScalesPerRow + i / 32 * TileRows + row % TileRows;
+    return row / TileRows * TileRows * ScalesPerRow + i / 32 * TileRows + row % 8 * 2 +
+           row % TileRows / 8;
 #else
     return row * ScalesPerRow + i / 32;
 #endif
@@ -363,6 +365,8 @@ DEVICE void stage(int *dst, const int *src, int lane) {
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 #endif
+// The scales of a lane's two rows, loaded together.
+typedef float Scales __attribute__((ext_vector_type(2)));
 // A warp multiplies 16 streams by 8 output channels, applying both
 // FP32 scales after each 32-element integer dot product.
 // Blocks is a constant so that the loop unrolls fully. Its loads can then
@@ -413,10 +417,10 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
             : "=r"(z[0]), "=r"(z[1]), "=r"(z[2]), "=r"(z[3])
             : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[32]), "r"(x[8 * Q8WordsPerRow + 32]),
               "r"(w[0]), "r"(w[32]));
+        Scales rows = *(const Scales *)(s + row * ScalesPerRow + b * TileRows + 2 * rowInHalf);
 #pragma unroll
         for (int i = 0; i < 4; i++)
-            acc[i] += z[i] * d[b * stride + col + 2 * columnPair + i % 2] *
-                      s[row * ScalesPerRow + b * TileRows + rowInHalf + i / 2 * 8];
+            acc[i] += z[i] * d[b * stride + col + 2 * columnPair + i % 2] * rows[i / 2];
     }
 #endif
 }
