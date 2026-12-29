@@ -191,31 +191,26 @@ DEVICE void store_activation(float v, int i, char *out, float *scales, size_t ro
 }
 
 // One CTA per sequence. Apply pending residuals before normalization.
-// Each thread reads x once, keeps its values and weights in registers and stages
-// x in shared memory, where one warp sums the squares in a fixed FP32 order.
+// Each thread owns a channel and stages x in shared memory, where one warp sums
+// the squares in a fixed FP32 order. A thread per channel matters: the divisions
+// of store_activation kept the four warps of a 128-thread block busy for longer
+// than its loads took.
 KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
                       const float *__restrict__ left, const float *__restrict__ right, int mode,
                       char *__restrict__ out, float *__restrict__ scales) {
-    constexpr int Threads = 128, PerThread = ModelWidth / Threads;
     __attribute__((shared)) static float staged[ModelWidth];
     __attribute__((shared)) static float inv;
     x += ROW * ModelWidth;
-    int lane = reg_tid_x();
-    float value[PerThread], weight[PerThread];
-#pragma unroll
-    for (int n = 0; n < PerThread; ++n) {
-        int i = lane + n * Threads;
-        float v = x[i];
-        weight[n] = w[i];
-        if (mode) {
-            int k = ROW * ModelWidth + i;
-            v += mode == 2 ? left[k] + right[k] : left[k];
-            x[i] = v;
-        }
-        value[n] = staged[i] = v;
+    int i = reg_tid_x();
+    float v = x[i], weight = w[i];
+    if (mode) {
+        int k = ROW * ModelWidth + i;
+        v += mode == 2 ? left[k] + right[k] : left[k];
+        x[i] = v;
     }
+    staged[i] = v;
     asm volatile("bar.sync 0;" ::: "memory");
-    if (lane < 32) {
+    if (i < 32) {
         float sum = 0;
 #if HALF_STATE
         // Fast mode uses a warp reduction, changing the FP32 addition order.
@@ -232,15 +227,11 @@ KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
         for (int j = 0; j < ModelWidth; ++j)
             sum += staged[j] * staged[j];
 #endif
-        if (!lane)
+        if (!i)
             inv = 1.f / sqrt(sum / float(ModelWidth) + 1e-5f);
     }
     asm volatile("bar.sync 0;" ::: "memory");
-#pragma unroll
-    for (int n = 0; n < PerThread; ++n) {
-        int i = lane + n * Threads;
-        store_activation(value[n] * inv * weight[n], i, out, scales);
-    }
+    store_activation(v * inv * weight, i, out, scales);
 }
 
 // The gemm kernels serve few rows. There a kernel lasts about as long as one

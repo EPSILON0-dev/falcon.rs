@@ -417,7 +417,13 @@ impl Engine {
                 )
             }
         } else {
-            (name.to_string(), layout(width), tile)
+            // norm_pack is one block per row, one thread per channel.
+            let shape = if name == "norm_pack" {
+                (1, width)
+            } else {
+                layout(width)
+            };
+            (name.to_string(), shape, tile)
         };
         let function = self.function(&name)?;
         self.ops.push(Op {
@@ -697,7 +703,7 @@ impl Engine {
             let norm_w = self.floats(&weight("attn_norm.weight").floats)?;
             op!(
                 "norm_pack",
-                128,
+                512,
                 x,
                 norm_w,
                 down,
@@ -747,7 +753,7 @@ impl Engine {
             proj!(weight("ssm_out.weight"), 512, 768, m_out, ma, ms);
 
             let ffn_norm = self.floats(&weight("ffn_norm").floats)?;
-            op!("norm_pack", 128, x, ffn_norm, att_out, m_out, 2, a, s);
+            op!("norm_pack", 512, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
             self.ops.last_mut().unwrap().join = true;
             // One output per pair of weight rows, packed for ffn_down in the
@@ -761,7 +767,7 @@ impl Engine {
         self.prefill_end = self.ops.len();
         let logits = z!(32768);
         let final_norm = self.floats(&w["output_norm.weight"].floats)?;
-        op!("norm_pack", 128, x, final_norm, down, down, 1, a, s);
+        op!("norm_pack", 512, x, final_norm, down, down, 1, a, s);
         self.op(
             "gemm",
             32768,
