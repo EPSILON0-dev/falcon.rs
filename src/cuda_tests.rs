@@ -103,6 +103,17 @@ fn cuda_large_batch() -> Result<(), Box<dyn Error>> {
     let ids: Vec<_> = (0..KINDS)
         .map(|k| generated_ids(&tok, 300 + k as u64, LEN))
         .collect();
+    let huge = cli::Args::try_parse_from([
+        "falconrs",
+        "--runtime",
+        "cuda",
+        "--turbo",
+        "--context-length",
+        "8192",
+    ])?;
+    let error = cuda::Engine::from_args(&model.weights, SLOTS, 0, &huge).err();
+    let error = error.expect("1024 slots of 8192 tokens cannot fit");
+    assert!(error.contains("need") && error.contains("int8"), "{error}");
     let mut engine = cuda::Engine::from_args(&model.weights, SLOTS, 0, &args)?;
     // Row r holds sequence r % KINDS in a slot counted from the top.
     let rows = |width: usize, pos: usize| -> Vec<_> {

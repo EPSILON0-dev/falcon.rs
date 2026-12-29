@@ -17,6 +17,9 @@ type Module = *mut c_void;
 type Function = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
 const OUT_OF_MEMORY: CuResult = 2;
+// The error of an allocation that does not fit, replaced by a report of the sizes.
+const NO_MEMORY: &str = "CUDA out of memory";
+
 struct Driver {
     event_create: unsafe extern "C" fn(*mut Ctx, u32) -> CuResult,
     event_destroy: unsafe extern "C" fn(Ctx) -> CuResult,
@@ -45,6 +48,7 @@ struct Driver {
     copy_in: unsafe extern "C" fn(DevicePtr, *const c_void, usize) -> CuResult,
     copy_out: unsafe extern "C" fn(*mut c_void, DevicePtr, usize) -> CuResult,
     memset: unsafe extern "C" fn(DevicePtr, u8, usize) -> CuResult,
+    memory_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
     module_load: unsafe extern "C" fn(*mut Module, *const c_void) -> CuResult,
     module_unload: unsafe extern "C" fn(Module) -> CuResult,
     module_func: unsafe extern "C" fn(*mut Function, Module, *const c_char) -> CuResult,
@@ -116,6 +120,7 @@ impl Driver {
                 copy_in: sym!("cuMemcpyHtoD_v2"),
                 copy_out: sym!("cuMemcpyDtoH_v2"),
                 memset: sym!("cuMemsetD8_v2"),
+                memory_info: sym!("cuMemGetInfo_v2"),
                 module_load: sym!("cuModuleLoadData"),
                 module_unload: sym!("cuModuleUnload"),
                 module_func: sym!("cuModuleGetFunction"),
@@ -235,6 +240,9 @@ pub struct Engine {
     context: Ctx,
     module: Module,
     allocations: Vec<DevicePtr>,
+    // While planning, buffers are only added up in bytes, not allocated.
+    planning: bool,
+    bytes: usize,
     // The least recently used graph comes first.
     graphs: Vec<(Shape, Ctx)>,
     // Steps replayed from a graph that an earlier call captured.
@@ -287,14 +295,14 @@ impl Drop for Engine {
 impl Engine {
     fn alloc(&mut self, bytes: usize, data: Option<*const c_void>) -> Result<DevicePtr> {
         let mut p = 0;
+        if self.planning {
+            self.bytes += bytes;
+            return Ok(p);
+        }
         unsafe {
             let code = (self.driver.alloc)(&mut p, bytes);
             if code == OUT_OF_MEMORY {
-                return Err(format!(
-                    "Not enough GPU memory for {} slots of {} tokens; \
-                     lower --batch-size or --context-length",
-                    self.capacity, self.context_len
-                ));
+                return Err(NO_MEMORY.into());
             }
             check(code, "allocation")?;
             self.allocations.push(p);
@@ -305,6 +313,34 @@ impl Engine {
             }
         }
         Ok(p)
+    }
+    // Free and total bytes of the device. Free excludes other processes.
+    fn memory(&self) -> Result<(usize, usize)> {
+        let (mut free, mut total) = (0, 0);
+        unsafe {
+            check(
+                (self.driver.memory_info)(&mut free, &mut total),
+                "memory query",
+            )?;
+        }
+        Ok((free, total))
+    }
+    fn memory_error(&self, int8: bool, free: usize, total: usize) -> String {
+        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+        format!(
+            "Not enough GPU memory: {} slots of {} tokens need {:.1} GiB, but only {:.1} of \
+             {:.1} GiB is free. Lower --batch-size or --context-length{}.",
+            self.capacity,
+            self.context_len,
+            gib(self.bytes),
+            gib(free),
+            gib(total),
+            if int8 {
+                ""
+            } else {
+                ", or use --kv-cache-format int8"
+            }
+        )
     }
     fn floats(&mut self, data: &[f32]) -> Result<DevicePtr> {
         self.alloc(std::mem::size_of_val(data), Some(data.as_ptr().cast()))
@@ -454,6 +490,8 @@ impl Engine {
             context,
             module: ptr::null_mut(),
             allocations: vec![],
+            planning: false,
+            bytes: 0,
             ops: vec![],
             prefill_end: 0,
             meta: 0,
@@ -544,7 +582,24 @@ impl Engine {
                 .map(String::as_str)
                 .unwrap_or("NVIDIA GPU")
         );
+        // Size every buffer first: a batch that cannot fit fails here with the
+        // sizes, not somewhere in the middle of allocating it.
+        engine.planning = true;
         engine.setup(w, int8, half_state, i8_state)?;
+        engine.planning = false;
+        engine.ops.clear();
+        let (free, total) = engine.memory()?;
+        if engine.bytes > free {
+            return Err(engine.memory_error(int8, free, total));
+        }
+        if let Err(error) = engine.setup(w, int8, half_state, i8_state) {
+            // Fragmentation, or another process took memory in the meantime.
+            if error != NO_MEMORY {
+                return Err(error);
+            }
+            let (free, total) = engine.memory()?;
+            return Err(engine.memory_error(int8, free, total));
+        }
         if args.turbo || args.cuda_graphs || args.cuda_parallel {
             unsafe {
                 check(
