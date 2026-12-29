@@ -68,6 +68,14 @@ pub struct Args {
     /// Decode N steps before reading GPU results (1–64, default 1).
     #[arg(long, help_heading="Benchmark", requires="benchmark", value_parser=clap::value_parser!(u32).range(1..=64))]
     pub sync_every: Option<u32>,
+    /// Run the timed decode steps at positions P..P+63 [default: after the prompt].
+    #[arg(
+        long,
+        value_name = "P",
+        help_heading = "Benchmark",
+        requires = "benchmark"
+    )]
+    pub benchmark_position: Option<u32>,
     /// Write generated token IDs as a JSON array.
     #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
     pub trace: Option<std::path::PathBuf>,
@@ -143,6 +151,20 @@ impl Args {
         }
         Ok(None)
     }
+    /// First position of the 64 timed benchmark steps after a `prompt`-token prompt.
+    pub fn benchmark_start(&self, prompt: usize) -> Result<usize, String> {
+        let Some(position) = self.benchmark_position else {
+            return Ok(prompt);
+        };
+        let (position, context) = (position as usize, self.context_length as usize);
+        if position < prompt || position.saturating_add(64) > context {
+            return Err(format!(
+                "--benchmark-position {position} is out of range: 64 steps after a {prompt}-token \
+                 prompt need {prompt} <= P <= context length - 64 (context length {context})"
+            ));
+        }
+        Ok(position)
+    }
     pub fn port(&self) -> Result<u16, String> {
         match (&self.prompt[..], self.server_port) {
             ([], port) => Ok(port.unwrap_or(8080)),
@@ -191,6 +213,27 @@ mod tests {
                 .unwrap(),
             9001
         );
+    }
+    #[test]
+    fn benchmark_position() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                ["falconrs", "--benchmark", "--context-length", "2048"]
+                    .iter()
+                    .chain(extra),
+            )
+            .unwrap()
+        };
+        assert_eq!(parse(&[]).benchmark_start(20), Ok(20));
+        for position in [20, 1960, 1984] {
+            let args = parse(&["--benchmark-position", &position.to_string()]);
+            assert_eq!(args.benchmark_start(20), Ok(position));
+        }
+        for position in ["19", "1985", "4294967295"] {
+            let args = parse(&["--benchmark-position", position]);
+            assert!(args.benchmark_start(20).is_err());
+        }
+        assert!(Args::try_parse_from(["falconrs", "--benchmark-position", "100"]).is_err());
     }
     #[test]
     fn invalid_options() {

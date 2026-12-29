@@ -25,6 +25,11 @@ The server and benchmark default to 64 slots at 8192 tokens per slot
 (2048 with the context-2k build feature). Turbo defaults to 256 slots at
 2048 tokens. Both limits are independently adjustable and affect VRAM usage.
 
+`--benchmark-position P` runs the 64 timed steps at positions P..P+63
+instead of right after the prompt, to measure decode speed with a long
+context (P + 64 must not exceed the context length). The skipped KV cache
+positions are zero, so this measures speed, not generated text.
+
 ## HTTP
 
 ```sh

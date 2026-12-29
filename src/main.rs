@@ -123,6 +123,8 @@ fn benchmark(
             .collect();
         let len = prompts[0].len();
         assert!(prompts.iter().all(|p| p.len() == len));
+        // Checked before the prompt runs, so a bad position fails early.
+        let from = args.benchmark_start(len)?;
         let mut rows: Vec<_> = (0..width).map(|i| (i, 0, 0)).collect();
         // Warm both the prompt and decode paths, including device JIT.
         engine.batch(&rows, true)?;
@@ -142,8 +144,8 @@ fn benchmark(
         let start = Instant::now();
         // Force a fixed number of steps even if a sequence emits EOS.
         let interval = args.sync_every.unwrap_or(1) as usize;
-        for pos in (len..len + 64).step_by(interval) {
-            let steps = interval.min(len + 64 - pos);
+        for pos in (from..from + 64).step_by(interval) {
+            let steps = interval.min(from + 64 - pos);
             for (slot, p, id) in &mut rows {
                 *p = pos;
                 *id = next[*slot] as usize;
