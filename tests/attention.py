@@ -92,7 +92,8 @@ def compile_kernel(path, arch, context, int8):
     layout = [re.search(rf"\b{name} \+= ROW \* (\w+);", rotary)[1] for name in "qkv"]
     layout += ["ActivationStride", "KV_STRIDE"]
     body = "".join(f"    out[{i}] = {value};\n" for i, value in enumerate(layout))
-    source += f"\nKERNEL void test_layout(int *out) {{\n{body}}}\n"
+    # launch runs a full block; one thread writes.
+    source += f"\nKERNEL void test_layout(int *out) {{\n    if (reg_tid_x() != 0)\n        return;\n{body}}}\n"
     with tempfile.TemporaryDirectory() as directory:
         cu, ptx = os.path.join(directory, "kernel.cu"), os.path.join(directory, "kernel.ptx")
         with open(cu, "w") as file:
