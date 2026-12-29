@@ -72,6 +72,10 @@ fn cuda_full_batch_and_slot_reuse() -> Result<(), Box<dyn Error>> {
             }
         }
         assert!(engine.batch(&[(0, 260, 500)], false).is_err());
+        // Rejected input does not stop the engine.
+        assert!(engine.batch(&[(0, 0, 1), (0, 0, 1)], true).is_err());
+        assert!(engine.decode_chunk(&[(0, 0, 1)], 65).is_err());
+        assert!(!engine.failed());
         assert!(
             engine
                 .batch(&[(255, 0, 500), (255, 0, 501)], false)
