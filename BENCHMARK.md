@@ -66,6 +66,15 @@ The server queues max(1024, slots) connections that wait to be accepted; the
 kernel caps this at `net.core.somaxconn`. With the former queue of 128, a burst
 of 256 clients could overflow it, and those clients retried after a second.
 
+After a CUDA error while running, the engine is not used again: `/health` and
+completion requests get status 503, and the server has to be restarted. A driver
+call that hangs instead of failing is not detected. Rejected input does not stop
+the engine. If a launch graph does not fit in GPU memory, the server prints that
+once, keeps the graphs it has and runs new shapes without one.
+
+`python tests/gpu_failure.py target/release/falconrs` checks this with a stand-in
+for libcuda.so.1 whose downloads start to fail (it needs the GPU and gcc).
+
 ## RTX 5080 16 GB results
 
 Ubuntu, driver 595.112, clang 21, `--turbo --benchmark`, medians of three runs.

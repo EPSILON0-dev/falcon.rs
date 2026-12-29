@@ -19,7 +19,7 @@ make download-model
 ./target/release/falconrs "What is the capital of France?"
 ```
 
-The download target fetches the [Q8_0 weights from TII](https://huggingface.co/tiiuae/Falcon-H1-Tiny-90M-Instruct-GGUF) into `model/`. Keep a single GGUF there. The loader expects this specific architecture and tensor layout. It rejects a file in which a tensor is missing or has the wrong type or size, and names that tensor.
+The download target fetches the [Q8_0 weights from TII](https://huggingface.co/tiiuae/Falcon-H1-Tiny-90M-Instruct-GGUF) into `model/`. Keep a single GGUF there. The loader expects this specific architecture and tensor layout. It rejects a file whose tensors are missing, duplicated, of the wrong type or shape or not finite, or whose vocabulary does not fit the tokenizer, and says what is wrong.
 
 The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cpu` or `--runtime cuda` to choose explicitly. CUDA needs compute capability 7.5 (Turing) or newer. INT8 Tensor Core projections are used on 8.0+ for capacities of at least 16 slots. If `clang++` or the driver does not support the GPU's own target, the engine tries older ones and prints which one it uses.
 
@@ -61,6 +61,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 The server supports a subset of the OpenAI chat and text completion APIs, plus `/v1/models`, `/health` and native `/completion`. Decoding is greedy. The API has no authentication and binds to localhost by default.
+
+If the GPU fails, the server stays up but answers `/health` and all completion requests with status 503 until it is restarted. Streams that were running end with an `{"error": ...}` event.
 
 ## Reproduce the measurements
 
