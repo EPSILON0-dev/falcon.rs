@@ -139,14 +139,15 @@ enum MetaField { Token, Position, Slot, BatchSize, MetaWidth };
 #if KV_INT8
 // An INT8 head is 64 signed bytes and a half scale. Positions are numbered
 // slot * CONTEXT + position over all slots and grouped in blocks. A block holds
-// the codes of its positions, both heads of each, then the scales, one head after
-// the other. So codes are 16-byte aligned for any CONTEXT, scales of neighbouring
-// positions are contiguous and a position takes KV_STRIDE half words.
+// the codes of its positions, one head after the other, then their scales in the
+// same order. So codes are 16-byte aligned for any CONTEXT, a position takes
+// KV_STRIDE half words and a CTA reads whole 1 KiB runs of its own head's codes.
+// Alternating the heads by position was 14% slower at long context.
 constexpr int KvBlock = 16; // Engine::setup rounds the cache up to whole blocks
 constexpr int KvCodes = HeadWidth / 2; // half words of codes per head
 constexpr int KvBlockWords = KvBlock * KV_STRIDE;
 DEVICE size_t kv_codes(size_t position, int group) {
-    return position / KvBlock * KvBlockWords + (position % KvBlock * KvHeads + group) * KvCodes;
+    return position / KvBlock * KvBlockWords + (group * KvBlock + position % KvBlock) * KvCodes;
 }
 DEVICE size_t kv_scale(size_t position, int group) {
     return position / KvBlock * KvBlockWords + KvBlock * KvHeads * KvCodes + group * KvBlock +
