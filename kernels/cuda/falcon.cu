@@ -483,7 +483,7 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
         unsigned sb = ((const unsigned *)d)[b / 4 * stride + col + rowInHalf];
         // Accumulating in the instruction (z as the next block's input) makes
         // the driver issue one block's loads at a time: 40 registers instead of
-        // up to 160, 20% slower at 64 rows and 40% at 1. Start from zero and add.
+        // up to 160, about 30% slower at 64 rows and 40% at 1. Start from zero and add.
         float z[4] = {};
         if (b % 4 == 0)
             MX_MMA(0);
