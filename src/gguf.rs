@@ -47,6 +47,12 @@ fn scale(bits: u16) -> f32 {
     let mantissa = (bits & 1023) as f32;
     sign * if exp == 0 {
         mantissa * 2f32.powi(-24)
+    } else if exp == 31 {
+        if mantissa == 0.0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
     } else {
         (1024.0 + mantissa) * 2f32.powi(exp as i32 - 25)
     }
@@ -176,18 +182,32 @@ fn read_tensor(name: &str, kind: Kind, values: usize, src: &[u8]) -> io::Result<
     };
     let mut w = Tensor::default();
     match kind {
-        Kind::F32 => w.floats.extend(
-            src.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b)),
-        ),
+        Kind::F32 => {
+            w.floats.extend(
+                src.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b)),
+            );
+            if let Some(i) = w.floats.iter().position(|v| !v.is_finite()) {
+                return Err(bad(format!(
+                    "Tensor {name}: expected finite weights, found {} at {i}",
+                    w.floats[i]
+                )));
+            }
+        }
         Kind::Q8 => {
             w.blocks.reserve(values / 32);
             for block in src.as_chunks::<34>().0 {
                 let d = scale(u16::from_le_bytes([block[0], block[1]]));
                 let q: [u8; 32] = block[2..].try_into().unwrap();
                 w.blocks.push((q.map(|x| x as i8), d));
+            }
+            if let Some(i) = w.blocks.iter().position(|(_, d)| !d.is_finite()) {
+                return Err(bad(format!(
+                    "Tensor {name}: expected finite scales, found {} in block {i}",
+                    w.blocks[i].1
+                )));
             }
         }
     }
@@ -416,4 +436,24 @@ fn half_scales() {
     assert_eq!(scale(0x3c00), 1.);
     assert_eq!(scale(0xb800), -0.5);
     assert_eq!(scale(1), 2f32.powi(-24));
+    assert_eq!(scale(0x7bff), 65504.);
+    assert_eq!(scale(0x7c00), f32::INFINITY);
+    assert_eq!(scale(0xfc00), f32::NEG_INFINITY);
+    assert!(scale(0x7c01).is_nan());
+}
+
+#[test]
+fn non_finite_values() {
+    let floats = [1.0, f32::NAN].map(f32::to_le_bytes).concat();
+    assert_eq!(
+        error(read_tensor("a", Kind::F32, 2, &floats)),
+        "Tensor a: expected finite weights, found NaN at 1"
+    );
+    // Two blocks of a scale and 32 values; the second scale is infinite.
+    let mut blocks = [0; 68];
+    blocks[35] = 0x7c;
+    assert_eq!(
+        error(read_tensor("b", Kind::Q8, 64, &blocks)),
+        "Tensor b: expected finite scales, found inf in block 1"
+    );
 }
