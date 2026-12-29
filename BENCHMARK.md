@@ -13,8 +13,9 @@ CPU inference needs neither.
 CUDA needs compute capability 7.5 or newer; older GPUs are refused before
 anything is compiled. The kernels are built for the newest target the GPU
 supports. If clang++ does not know it, or the driver rejects the PTX, the
-engine prints the reason, tries the next older target, down to sm_80 (sm_75
-below 16 slots), and prints the target it ends up using.
+engine prints the reason, tries the next older target and prints the one it
+ends up using. The oldest is sm_80 for the Tensor Core kernels, used from 16
+slots on and with `--cuda-fp16` for any number of slots, and sm_75 otherwise.
 
 ```sh
 cargo build --release --locked
@@ -31,7 +32,8 @@ The server and benchmark default to 64 slots at 8192 tokens per slot
 (2048 with the context-2k build feature). Turbo defaults to 256 slots at
 2048 tokens. Both limits are independently adjustable and affect VRAM usage.
 CUDA accepts up to 1024 slots; on a 16 GB card 1024 slots fit at 1024 tokens
-each, and at 2048 only with `--kv-cache-format int8`.
+each. At 2048 they need both `--turbo`, for its INT8 Mamba state, and
+`--kv-cache-format int8`.
 
 `--benchmark-position P` runs the 64 timed steps at positions P..P+63
 instead of right after the prompt, to measure decode speed with a long
@@ -215,7 +217,9 @@ There is no fallback to another target. RTX 5080, FP16 KV, tokens/s:
 
 Against FP16 projections, MXFP8 kept 87.3% of the greedy choices with a KL
 divergence of 0.112; the default INT8 projections kept 95.9% with 0.011.
-`--cuda-mxfp8-int8 LIST` leaves chosen projections in INT8.
+`--cuda-mxfp8-int8 LIST` leaves chosen projections in INT8. LIST is separated by
+commas: `proj` (Q, K, V and SSM input), `attn_out`, `ssm_out`, `up` (FFN up and
+gate), `down` and `head`.
 
 ## GPU feedback between decode steps
 

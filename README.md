@@ -45,7 +45,7 @@ Each slot's budget includes the prompt and generated tokens. Both limits affect 
 ./target/release/falconrs --turbo --server --kv-cache-format int8 --context-length 8192
 ```
 
-`--kv-cache-format int8` cuts the KV cache to about 6.4 KiB per slot and position. On the RTX 5080, decoding with a nearly full context is 1.7–1.8 times faster with many slots, and 256 slots of 8,192 tokens fit in 16 GB. It changes some predictions: over 129,600 positions of long texts, 95.2% of the greedy choices matched the FP16 cache and perplexity rose by about 0.3%, with no loss that grows with the position. Turbo keeps the FP16 cache by default. [Speed and quality measurements](BENCHMARK.md#int8-kv-cache).
+`--kv-cache-format int8` cuts the KV cache to about 6.2 KiB per slot and position. On the RTX 5080, decoding with a nearly full context is 1.7–1.8 times faster with many slots, and 256 slots of 8,192 tokens fit in 16 GB. It changes some predictions: over 129,600 positions of long texts, 95.2% of the greedy choices matched the FP16 cache and perplexity rose by about 0.3%, with no loss that grows with the position. Turbo keeps the FP16 cache by default. [Speed and quality measurements](BENCHMARK.md#int8-kv-cache).
 
 Send a streaming chat request from another terminal:
 
@@ -79,4 +79,4 @@ python3 tests/stress.py 8080 256 32
 
 That workload measured **~47,000 aggregate tokens/s** on the RTX 5080, where the Python client is a large part of the time. Results depend on prompt length, concurrency, GPU clocks and client overhead.
 
-Run `./target/release/falconrs --help` for all options. Use `cargo test --release` for unit tests. [BENCHMARK.md](BENCHMARK.md) covers GPU checks, precision comparisons and experimental flags.
+Run `./target/release/falconrs --help` for the user options; hidden experimental flags are described in [BENCHMARK.md](BENCHMARK.md). Use `cargo test --release` for unit tests. BENCHMARK.md also covers GPU checks and precision comparisons.
