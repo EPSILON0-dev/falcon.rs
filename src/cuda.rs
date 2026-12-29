@@ -187,6 +187,87 @@ const PROJECTION_WIDTH: usize = QUERY_WIDTH + 2 * KV_WIDTH + SSM_INPUT_WIDTH;
 const ATTENTION_TILE: usize = 128;
 const PARTIAL_FLOATS: usize = 64 + 2;
 
+// Which projections --cuda-mxfp8 runs in MXFP8. The others, named in
+// --cuda-mxfp8-int8, stay INT8 together with the activations they read.
+#[derive(Clone, Copy, Default)]
+struct Mxfp8 {
+    enabled: bool,
+    proj: bool, // the fused [q | k | v | SSM input] projection
+    attn_out: bool,
+    ssm_out: bool,
+    up: bool, // the fused FFN up and gate projections
+    down: bool,
+    head: bool,
+}
+
+impl Mxfp8 {
+    fn new(enabled: bool, int8: Option<&str>) -> Result<Self> {
+        let mut this = Self {
+            enabled,
+            proj: enabled,
+            attn_out: enabled,
+            ssm_out: enabled,
+            up: enabled,
+            down: enabled,
+            head: enabled,
+        };
+        for name in int8.into_iter().flat_map(|list| list.split(',')) {
+            *match name {
+                "proj" => &mut this.proj,
+                "attn_out" => &mut this.attn_out,
+                "ssm_out" => &mut this.ssm_out,
+                "up" => &mut this.up,
+                "down" => &mut this.down,
+                "head" => &mut this.head,
+                _ => return Err(format!("Unknown projection {name:?} in --cuda-mxfp8-int8")),
+            } = false;
+        }
+        Ok(this)
+    }
+}
+
+// The magnitude of an e4m3 code 0..=126: 3 mantissa bits, exponent bias 7,
+// subnormals below 2^-6. Code 127 is NaN and there is no infinity.
+fn e4m3_value(code: u8) -> f32 {
+    let (exponent, mantissa) = (i32::from(code >> 3), f32::from(code & 7));
+    if exponent == 0 {
+        mantissa / 8. / 64.
+    } else {
+        (1. + mantissa / 8.) * 2f32.powi(exponent - 7)
+    }
+}
+
+// Round to nearest, ties to the even code, saturating at 448.
+fn e4m3(x: f32, table: &[f32; 127]) -> u8 {
+    let magnitude = x.abs();
+    let above = table.partition_point(|&v| v < magnitude).min(126);
+    let code = if above == 0 {
+        0
+    } else {
+        let (low, high) = (magnitude - table[above - 1], table[above] - magnitude);
+        if low < high || low == high && above % 2 == 1 {
+            above - 1
+        } else {
+            above
+        }
+    };
+    code as u8 | u8::from(x.is_sign_negative()) << 7
+}
+
+// The ue8m0 byte, a biased exponent, for values up to `peak`: the smallest power
+// of two that keeps them within 448, as in store_activation.
+fn ue8m0_for(peak: f32) -> u8 {
+    (((peak.to_bits() + 0x1f_ffff) >> 23) as i32 - 8).clamp(0, 253) as u8
+}
+
+// One block of 32 weights: e4m3 codes and their shared scale byte.
+fn mxfp8_block(block: &[i8; 32], scale: f32, table: &[f32; 127]) -> ([u8; 32], u8) {
+    let values = block.map(|v| v as f32 * scale);
+    let sf = ue8m0_for(values.iter().fold(0f32, |a, b| a.max(b.abs())));
+    let inverse = f32::from_bits((254 - u32::from(sf)) << 23);
+    (values.map(|v| e4m3(v * inverse, table)), sf)
+}
+
 // The split-K form of an attention op: a tile kernel writes partials to memory and
 // a merge kernel folds them, with the same results as the single kernel.
 struct Split {
@@ -243,7 +324,14 @@ struct Op {
 pub struct Engine {
     driver: Arc<Driver>,
     context: Ctx,
+    // The kernels looked up from here on. With --cuda-mxfp8 one of `modules`,
+    // chosen by use_formats; otherwise the only one.
     module: Module,
+    // Indexed by MX_IN + 2 * MX_OUT.
+    modules: Vec<Module>,
+    mxfp8: Mxfp8,
+    #[cfg(test)]
+    logits: DevicePtr,
     allocations: Vec<DevicePtr>,
     // While planning, buffers are only added up in bytes, not allocated.
     planning: bool,
@@ -290,8 +378,10 @@ impl Drop for Engine {
             for &p in &self.allocations {
                 (self.driver.free)(p);
             }
-            if !self.module.is_null() {
-                (self.driver.module_unload)(self.module);
+            for &module in &self.modules {
+                if !module.is_null() {
+                    (self.driver.module_unload)(module);
+                }
             }
             if !self.context.is_null() {
                 (self.driver.ctx_destroy)(self.context);
@@ -395,6 +485,41 @@ impl Engine {
             self.alloc(q.len(), Some(q.as_ptr().cast()))?,
             self.floats(&d)?,
         ))
+    }
+    // As matrix for the Tensor Core layout, converted to e4m3. The scale bytes
+    // of four consecutive blocks of a weight row share a word.
+    fn matrix_mxfp8(
+        &mut self,
+        t: &Tensor,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        if t.blocks.len() != rows * cols / 32 || rows % 8 != 0 || cols % 128 != 0 {
+            return Err("Unexpected CUDA matrix shape".into());
+        }
+        let table = std::array::from_fn(|i| e4m3_value(i as u8));
+        let mut q = vec![0u8; rows * cols];
+        let mut d = vec![0u8; t.blocks.len()];
+        for (r, blocks) in t.blocks.chunks_exact(cols / 32).enumerate() {
+            for (b, (block, scale)) in blocks.iter().enumerate() {
+                let (codes, sf) = mxfp8_block(block, *scale, &table);
+                d[(b / 4 * rows + r) * 4 + b % 4] = sf;
+                for (j, &v) in codes.iter().enumerate() {
+                    let word = (b * rows + r / 8 * 8) * 8 + j / 16 * 32 + r % 8 * 4 + j % 16 / 4;
+                    q[word * 4 + j % 4] = v;
+                }
+            }
+        }
+        Ok((
+            self.alloc(q.len(), Some(q.as_ptr().cast()))?,
+            self.alloc(d.len(), Some(d.as_ptr().cast()))?,
+        ))
+    }
+    // Picks the kernel variants for the ops added next.
+    fn use_formats(&mut self, mx_in: bool, mx_out: bool) {
+        if self.mxfp8.enabled {
+            self.module = self.modules[usize::from(mx_in) + 2 * usize::from(mx_out)];
+        }
     }
     fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
         let mut args = args.to_vec();
@@ -506,7 +631,14 @@ impl Engine {
             )?;
         }
         let fp16 = args.cuda_fp16;
-        let tensor = major >= 8 && (capacity >= 16 || fp16);
+        if args.cuda_mxfp8 && (major, minor) != (12, 0) {
+            return Err(format!(
+                "--cuda-mxfp8 needs a Blackwell GPU of compute capability 12.0, this one is \
+                 {major}.{minor}"
+            ));
+        }
+        let mxfp8 = Mxfp8::new(args.cuda_mxfp8, args.cuda_mxfp8_int8.as_deref())?;
+        let tensor = major >= 8 && (capacity >= 16 || fp16 || mxfp8.enabled);
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
             submitted: (0, false),
@@ -520,6 +652,10 @@ impl Engine {
             driver,
             context,
             module: ptr::null_mut(),
+            modules: vec![],
+            mxfp8,
+            #[cfg(test)]
+            logits: 0,
             allocations: vec![],
             planning: false,
             bytes: 0,
@@ -560,7 +696,7 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let i8_state = args.turbo || args.cuda_i8;
         let half_state = args.turbo || args.cuda_fast;
-        let build = |arch: i32, module: &mut Module| -> Result<()> {
+        let build = |arch: &str, formats: usize, module: &mut Module| -> Result<()> {
             let compile = std::process::Command::new("clang++")
                 .args([
                     "-O3",
@@ -573,6 +709,8 @@ impl Engine {
                     "-S",
                 ])
                 .arg(format!("--cuda-gpu-arch=sm_{arch}"))
+                .args(mxfp8.enabled.then(|| format!("-DMX_IN={}", formats & 1)))
+                .args(mxfp8.enabled.then(|| format!("-DMX_OUT={}", formats >> 1)))
                 .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
                 .arg(format!("-DTENSOR={}", u8::from(tensor)))
                 .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
@@ -594,19 +732,29 @@ impl Engine {
             let code = unsafe { (engine.driver.module_load)(module, ptx.as_ptr().cast()) };
             check(code, "module load").map_err(|e| format!("{e}\n{log}"))
         };
-        // The baseline target serves older compilers and drivers.
-        let arch = gpu_arch(major, minor);
-        let baseline = if tensor { 80 } else { 75 };
-        let mut module = ptr::null_mut();
-        let mut built = build(arch, &mut module);
-        if arch != baseline
-            && let Err(error) = &built
-        {
-            eprintln!("CUDA: sm_{arch} failed, retrying with sm_{baseline}: {error}");
-            built = build(baseline, &mut module);
+        if mxfp8.enabled {
+            // The block-scaled mma exists only on sm_120a: no other target.
+            for formats in 0..4 {
+                let mut module = ptr::null_mut();
+                build("120a", formats, &mut module)?;
+                engine.modules.push(module);
+            }
+        } else {
+            // The baseline target serves older compilers and drivers.
+            let arch = gpu_arch(major, minor);
+            let baseline = if tensor { 80 } else { 75 };
+            let mut module = ptr::null_mut();
+            let mut built = build(&arch.to_string(), 0, &mut module);
+            if arch != baseline
+                && let Err(error) = &built
+            {
+                eprintln!("CUDA: sm_{arch} failed, retrying with sm_{baseline}: {error}");
+                built = build(&baseline.to_string(), 0, &mut module);
+            }
+            built?;
+            engine.modules.push(module);
         }
-        built?;
-        engine.module = module;
+        engine.module = engine.modules[0];
         eprintln!(
             "CUDA: {}",
             devices()
@@ -664,8 +812,13 @@ impl Engine {
         }
         macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, 1, &[$($arg as u64),+])? } }
         macro_rules! proj {
-            ($weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
-                let (q, d) = self.matrix($weight, $rows, $cols)?;
+            ($mx:expr,$weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
+                let (q, d) = if $mx {
+                    self.matrix_mxfp8($weight, $rows, $cols)?
+                } else {
+                    self.matrix($weight, $rows, $cols)?
+                };
+                self.use_formats($mx, false);
                 self.op(
                     "gemm",
                     $rows as usize,
@@ -674,6 +827,7 @@ impl Engine {
                 )?;
             }};
         }
+        let mx = self.mxfp8;
         let x = z!(512);
         // Each part is addressed by its first column in the fused projection.
         let projected = z!(PROJECTION_WIDTH);
@@ -709,10 +863,12 @@ impl Engine {
         }
         let rope = self.floats(&table)?;
         let (embedding, embedding_scale) = self.matrix(&w["token_embd.weight"], 32768, 512)?;
+        self.use_formats(false, false);
         op!("embed", 512, meta, embedding, embedding_scale, x);
         for i in 0..24 {
             let weight = |name: &str| &w[&format!("blk.{i}.{name}")];
             let norm_w = self.floats(&weight("attn_norm.weight").floats)?;
+            self.use_formats(false, mx.proj);
             op!(
                 "norm_pack",
                 512,
@@ -728,7 +884,7 @@ impl Engine {
                 ["attn_q", "attn_k", "attn_v", "ssm_in"]
                     .map(|name| weight(&format!("{name}.weight"))),
             );
-            proj!(&fused, PROJECTION_WIDTH, 512, projected, a, s);
+            proj!(mx.proj, &fused, PROJECTION_WIDTH, 512, projected, a, s);
             // Both heads of a position. INT8 heads are 64 bytes and a half
             // scale, kept in blocks of 16 positions (KvBlock in falcon.cu).
             let kv_bytes = if int8 {
@@ -740,6 +896,7 @@ impl Engine {
             let values = self.alloc(kv_bytes, None)?;
             // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
+            self.use_formats(false, mx.attn_out);
             if self.tensor {
                 op!("rotary", 256, rope, meta, q, k, v, keys, values);
                 op!("attention", 256, meta, q, keys, values, a, s);
@@ -759,10 +916,19 @@ impl Engine {
                 );
             }
             self.split_attention(partials)?;
-            proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
+            proj!(
+                mx.attn_out,
+                weight("attn_output.weight"),
+                512,
+                512,
+                att_out,
+                a,
+                s
+            );
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
             }
+            self.use_formats(false, mx.ssm_out);
             let history = z!(896 * 4);
             let conv_w = self.floats(&weight("ssm_conv1d.weight").floats)?;
             let conv_b = self.floats(&weight("ssm_conv1d.bias").floats)?;
@@ -784,29 +950,55 @@ impl Engine {
             op!(
                 "mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms
             );
-            proj!(weight("ssm_out.weight"), 512, 768, m_out, ma, ms);
+            proj!(
+                mx.ssm_out,
+                weight("ssm_out.weight"),
+                512,
+                768,
+                m_out,
+                ma,
+                ms
+            );
 
             let ffn_norm = self.floats(&weight("ffn_norm").floats)?;
+            self.use_formats(false, mx.up);
             op!("norm_pack", 512, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
             self.ops.last_mut().unwrap().join = true;
             // One output per pair of weight rows, packed for ffn_down in the
             // buffer that ssm_out has consumed.
             let fused = concat_rows([weight("ffn_up.weight"), weight("ffn_gate.weight")]);
-            let (q, d) = self.matrix(&fused, 1536, 512)?;
+            let (q, d) = if mx.up {
+                self.matrix_mxfp8(&fused, 1536, 512)?
+            } else {
+                self.matrix(&fused, 1536, 512)?
+            };
+            self.use_formats(mx.up, mx.down);
             let args = [q, d, a, s, 16, ma, ms, meta, 1536];
             self.op("gemm_swiglu", 768, 4, &args)?;
-            proj!(weight("ffn_down.weight"), 512, 768, down, ma, ms);
+            proj!(mx.down, weight("ffn_down.weight"), 512, 768, down, ma, ms);
         }
         self.prefill_end = self.ops.len();
         let logits = z!(32768);
         let final_norm = self.floats(&w["output_norm.weight"].floats)?;
+        self.use_formats(false, mx.head);
         op!("norm_pack", 512, x, final_norm, down, down, 1, a, s);
+        // The tied embedding stays INT8 for the lookup; MXFP8 needs its own copy.
+        let (head, head_scale) = if mx.head {
+            self.matrix_mxfp8(&w["token_embd.weight"], 32768, 512)?
+        } else {
+            (embedding, embedding_scale)
+        };
+        self.use_formats(mx.head, false);
+        #[cfg(test)]
+        {
+            self.logits = logits;
+        }
         self.op(
             "gemm",
             32768,
             4,
-            &[embedding, embedding_scale, a, s, 16, logits, meta, 32768],
+            &[head, head_scale, a, s, 16, logits, meta, 32768],
         )?;
         op!("greedy", 128, logits, self.result, meta);
         Ok(())
@@ -819,6 +1011,22 @@ impl Engine {
     pub fn batch(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<Vec<i32>> {
         self.submit(rows, sample)?;
         self.collect()
+    }
+    // The logits of the rows of the last sampled step.
+    #[cfg(test)]
+    pub fn logits(&mut self, rows: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; rows * 32768];
+        unsafe {
+            check(
+                (self.driver.ctx_set_current)(self.context),
+                "context selection",
+            )?;
+            check(
+                (self.driver.copy_out)(out.as_mut_ptr().cast(), self.logits, out.len() * 4),
+                "logit download",
+            )?;
+        }
+        Ok(out)
     }
     // Queues one step and returns while the GPU runs it, so the host can work
     // in the meantime. collect returns its tokens.
@@ -1005,5 +1213,34 @@ impl Engine {
             self.submitted = (rows.len() * steps, sample);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mxfp8_weights() {
+        let table = std::array::from_fn(|i| e4m3_value(i as u8));
+        assert_eq!((table[0], table[1], table[126]), (0., 1. / 512., 448.));
+        // Ties go to the even code, larger values saturate.
+        assert_eq!(e4m3(17., &table), e4m3(16., &table));
+        assert_eq!(e4m3(19., &table), e4m3(20., &table));
+        assert_eq!(e4m3(-1000., &table), 0xfe);
+        // 448 = 1.75 * 2^8 still fits, the next value needs a larger scale.
+        assert_eq!(ue8m0_for(448.), 127);
+        assert_eq!(ue8m0_for(449.), 128);
+        let mut block = [0i8; 32];
+        assert_eq!(mxfp8_block(&block, 0.5, &table), ([0; 32], 0));
+        block[0] = -128;
+        block[1] = 112;
+        block[2] = 19;
+        let (codes, sf) = mxfp8_block(&block, 0.25, &table);
+        let decoded = codes.map(|c| {
+            let sign = if c & 0x80 == 0 { 1. } else { -1. };
+            sign * e4m3_value(c & 0x7f) * 2f32.powi(i32::from(sf) - 127)
+        });
+        // 19 has five significant bits, one more than e4m3 holds.
+        assert_eq!(decoded[..3], [-32., 28., 5.]);
     }
 }

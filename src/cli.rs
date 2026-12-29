@@ -100,6 +100,13 @@ pub struct Args {
     /// Double-buffer weight loads on Tensor Cores. Experimental, slower on RTX 4060 Ti.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_async: bool,
+    /// Experimental: e4m3 projections with power-of-two block scales (compute
+    /// capability 12.0 only). Changes the output; see --cuda-mxfp8-int8.
+    #[arg(long, hide = true, conflicts_with_all = ["cuda_fp16", "cuda_async"])]
+    pub cuda_mxfp8: bool,
+    /// Projections --cuda-mxfp8 leaves in INT8: proj,attn_out,ssm_out,up,down,head.
+    #[arg(long, hide = true, requires = "cuda_mxfp8", value_name = "LIST")]
+    pub cuda_mxfp8_int8: Option<String>,
     /// Text to generate from. One prompt uses one slot.
     pub prompt: Vec<String>,
 }
@@ -114,7 +121,8 @@ impl Args {
             || self.cuda_graphs
             || self.cuda_parallel
             || self.cuda_async
-            || self.cuda_fp16;
+            || self.cuda_fp16
+            || self.cuda_mxfp8;
         let require_cuda = cuda_flags || self.benchmark || runtime == Some(Cuda);
         if require_cuda && runtime == Some(Cpu) {
             return Err("CUDA options and --benchmark cannot be used with CPU".into());

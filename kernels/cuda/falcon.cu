@@ -5,6 +5,14 @@
 #ifndef KV_INT8
 #define KV_INT8 0
 #endif
+// --cuda-mxfp8: a kernel reads (MX_IN) or writes (MX_OUT) e4m3 values with one
+// ue8m0 (power of two) scale byte per 32 of them instead of Q8 with FP32 scales.
+#ifndef MX_IN
+#define MX_IN 0
+#endif
+#ifndef MX_OUT
+#define MX_OUT 0
+#endif
 #define DEVICE static __attribute__((device)) inline
 #define KERNEL extern "C" __attribute__((global))
 // For bodies shared by several kernels: a real call would cost registers.
@@ -222,10 +230,26 @@ DEVICE void store_activation(float v, int i, char *out, float *scales, size_t ro
         asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(other) : "f"(peak), "r"(mask));
         peak = fmax(peak, other);
     }
+#if MX_OUT
+    // The smallest power of two that keeps the peak within e4m3's largest value,
+    // 448 = 1.75 * 2^8: the addition carries into the exponent above 1.75.
+    unsigned bits;
+    asm("mov.b32 %0, %1;" : "=r"(bits) : "f"(peak));
+    int sf = (int)((bits + 0x1fffff) >> 23) - 8;
+    sf = sf < 0 ? 0 : sf > 253 ? 253 : sf;
+    float inverse; // 2^(127 - sf)
+    asm("mov.b32 %0, %1;" : "=f"(inverse) : "r"((254 - sf) << 23));
+    if (!(i % 32))
+        ((unsigned char *)scales)[row * ScalesPerRow + i / 32] = sf;
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;" : "=h"(pair) : "f"(v * inverse));
+    out[row * ActivationStride + i] = (char)pair;
+#else
     float scale = peak / 127.f;
     if (!(i % 32))
         scales[activation_scale(row, i)] = scale;
     out[activation_byte(row, i)] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
+#endif
 #endif
 }
 
@@ -397,6 +421,17 @@ DEVICE void stage(int *dst, const int *src, int lane) {
 #endif
 // The scales of a lane's two rows, loaded together.
 typedef float Scales __attribute__((ext_vector_type(2)));
+#if MX_IN
+// One block of 32 e4m3 columns. The scales of its 16 rows come from byte Byte of
+// sa: lane 4g holds row g's and lane 4g + 1 row g + 8's. Lane 4g holds column g's.
+#define MX_MMA(Byte)                                                                               \
+    asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"               \
+        ".f32.e4m3.e4m3.f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "         \
+        "%10, {" #Byte ",0}, %11, {" #Byte ",0};"                                                  \
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])                                   \
+        : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[4]), "r"(x[8 * Q8WordsPerRow + 4]),          \
+          "r"(w[0]), "r"(w[32]), "r"(sa), "r"(sb))
+#endif
 // A warp multiplies 16 streams by 8 output channels, applying both
 // FP32 scales after each 32-element integer dot product.
 // Blocks is a constant so that the loop unrolls fully. Its loads can then
@@ -422,6 +457,30 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
             : "r"(x[0]), "r"(x[8 * HalfWordsPerRow]), "r"(x[4]), "r"(x[8 * HalfWordsPerRow + 4]),
               "r"(w[0]), "r"(w[32]));
+    }
+#elif MX_IN
+    // The scale bytes of four blocks share a word, per activation row and per
+    // weight column. The FP32 accumulation is chained through the instruction.
+    static_assert(Blocks % 4 == 0, "scale words cover four blocks");
+    int scaleRow = row + rowInHalf + (columnPair & 1) * 8;
+#pragma unroll
+    for (int g = 0; g < Blocks / 4; ++g) {
+        unsigned sa = ((const unsigned *)s)[scaleRow * (ScalesPerRow / 4) + g];
+        unsigned sb = ((const unsigned *)d)[g * stride + col + rowInHalf];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int b = 4 * g + k;
+            const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
+            const int *w = q + (b * stride + col) * 8 + lane;
+            if (k == 0)
+                MX_MMA(0);
+            else if (k == 1)
+                MX_MMA(1);
+            else if (k == 2)
+                MX_MMA(2);
+            else
+                MX_MMA(3);
+        }
     }
 #else
 #pragma unroll
