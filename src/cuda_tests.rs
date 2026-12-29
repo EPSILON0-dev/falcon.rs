@@ -105,3 +105,224 @@ fn state_precision_trace() {
     }
     fs::write(env::var("TRACE").unwrap(), format!("{trace:?}")).unwrap();
 }
+
+/// Deterministic English text that does not repeat: sentences with changing
+/// names, places, things and numbers. A seed always gives the same token ids.
+fn generated_ids(tok: &tokenizer::Tokenizer, seed: u64, len: usize) -> Vec<usize> {
+    const NAMES: [&str; 12] = [
+        "Alice", "Bruno", "Chen", "Dagmar", "Emeka", "Farid", "Greta", "Hiro", "Ines", "Jonas",
+        "Kavya", "Liam",
+    ];
+    const PLACES: [&str; 12] = [
+        "Lisbon",
+        "the harbour",
+        "Nairobi",
+        "a mountain village",
+        "Osaka",
+        "the old library",
+        "Quito",
+        "the research station",
+        "Warsaw",
+        "a desert camp",
+        "Tromso",
+        "the city market",
+    ];
+    const THINGS: [&str; 12] = [
+        "copper wire",
+        "seed samples",
+        "telescopes",
+        "bread loaves",
+        "water filters",
+        "maps",
+        "violins",
+        "solar panels",
+        "letters",
+        "bicycles",
+        "glass jars",
+        "engines",
+    ];
+    const TOPICS: [&str; 12] = [
+        "astronomy",
+        "cooking",
+        "tax law",
+        "marine biology",
+        "chess",
+        "architecture",
+        "medicine",
+        "music theory",
+        "geology",
+        "software",
+        "farming",
+        "history",
+    ];
+    // SplitMix64.
+    let mut state = seed;
+    let mut next = move |bound: usize| {
+        state = state.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) % bound as u64) as usize
+    };
+    let mut ids = Vec::with_capacity(len + 64);
+    for i in 1.. {
+        if ids.len() >= len {
+            break;
+        }
+        let name = NAMES[next(NAMES.len())];
+        let other = NAMES[next(NAMES.len())];
+        let place = PLACES[next(PLACES.len())];
+        let thing = THINGS[next(THINGS.len())];
+        let topic = TOPICS[next(TOPICS.len())];
+        let (count, year) = (next(9000) + 2, next(300) + 1780);
+        let text = match next(6) {
+            0 => format!("{name} carried {count} {thing} to {place} in {year}. "),
+            1 => format!("Note {i}: \"Who studies {topic} at {place}?\" asked {other}. "),
+            2 => format!(
+                "The price of {thing} rose by {}% while {name} was away. ",
+                count % 97
+            ),
+            3 => format!("\n\nChapter {i}. {name} and {other} argued about {topic} all night. "),
+            4 => format!("In {place}, the ledger lists {thing}: {count}, checked by {name}. "),
+            _ => format!(
+                "If {other} has {count} {thing} and sells {}, how many remain? ",
+                count / 3
+            ),
+        };
+        tok.encode(&text, &mut ids);
+    }
+    ids.truncate(len);
+    ids
+}
+
+#[test]
+#[ignore = "CUDA long-context teacher-forced trace; set TRACE to the output path"]
+fn long_context_trace() {
+    const SLOTS: usize = 8;
+    let model = gguf::load(&fs::read(model_path().unwrap()).unwrap()).unwrap();
+    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let options = env::var("FALCON_BENCH_ARGS").unwrap_or_default();
+    let len: usize = env::var("TRACE_LEN").map_or(4200, |v| v.parse().unwrap());
+    let args = cli::Args::try_parse_from(
+        ["falconrs", "--runtime", "cuda", "--context-length", "8192"]
+            .into_iter()
+            .chain(options.split_whitespace()),
+    )
+    .unwrap();
+    let ids: Vec<_> = (0..SLOTS)
+        .map(|slot| generated_ids(&tok, slot as u64, len))
+        .collect();
+    let mut engine = cuda::Engine::from_args(&model.weights, SLOTS, 0, &args).unwrap();
+    let mut trace = Vec::with_capacity(len * SLOTS);
+    for pos in 0..len {
+        let rows: Vec<_> = (0..SLOTS).map(|i| (i, pos, ids[i][pos])).collect();
+        trace.extend(engine.batch(&rows, true).unwrap());
+    }
+    fs::write(env::var("TRACE").unwrap(), format!("{trace:?}")).unwrap();
+}
+
+/// Slots at very different positions in one batch must produce the same tokens
+/// as each sequence run alone and as the same batch in another row order.
+/// Set LENGTHS_TRACE to also save the tokens. Options: FALCON_BENCH_ARGS
+/// (default --turbo). Both KV cache formats are tested.
+#[test]
+#[ignore = "requires local GGUF, CUDA and a few minutes"]
+fn cuda_attention_lengths() -> Result<(), Box<dyn Error>> {
+    // Sequence length at the first compared prediction, around the block edges
+    // of the kernel. Later steps also cross 64, 128, 256, 512, 2048 and 4096.
+    const LENGTHS: [usize; 16] = [
+        1, 31, 32, 33, 63, 65, 127, 128, 129, 255, 256, 257, 511, 513, 2047, 4095,
+    ];
+    const SLOTS: usize = LENGTHS.len();
+    const STEPS: usize = 8;
+    const SOLO_PREFILL: usize = 513;
+    let model = gguf::load(&fs::read(model_path()?)?)?;
+    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let options = env::var("FALCON_BENCH_ARGS").unwrap_or_else(|_| "--turbo".into());
+    let ids: Vec<_> = LENGTHS
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| generated_ids(&tok, 100 + i as u64, n + STEPS - 1))
+        .collect();
+    // The row and slot order of the second copy.
+    let order: Vec<usize> = (0..SLOTS).map(|j| (7 * j + 3) % SLOTS).collect();
+    let mut trace = Vec::new();
+    let mut failures = Vec::new();
+    for format in ["fp16", "int8"] {
+        let args = cli::Args::try_parse_from(
+            [
+                "falconrs",
+                "--runtime",
+                "cuda",
+                "--context-length",
+                "8192",
+                "--kv-cache-format",
+                format,
+            ]
+            .into_iter()
+            .chain(options.split_whitespace()),
+        )?;
+        // Slots 0.. hold the sequences in order, SLOTS.. a permuted copy and
+        // 2 * SLOTS.. the copy that is predicted alone.
+        let mut engine = cuda::Engine::from_args(&model.weights, 3 * SLOTS, 0, &args)?;
+        let copies: Vec<usize> = (0..SLOTS)
+            .chain(order.iter().copied())
+            .chain(0..SLOTS)
+            .collect();
+        // Short sequences of the last copy are also prefilled alone. The long
+        // ones would double the run time, so they share the common prefill.
+        let solo = |slot: usize, i: usize| slot >= 2 * SLOTS && LENGTHS[i] <= SOLO_PREFILL;
+        for i in 0..SLOTS {
+            for pos in 0..LENGTHS[i] - 1 {
+                if solo(2 * SLOTS + i, i) {
+                    engine.batch(&[(2 * SLOTS + i, pos, ids[i][pos])], false)?;
+                }
+            }
+        }
+        // Prefill the rest together. A sequence leaves when its prefix ends.
+        for pos in 0..LENGTHS[SLOTS - 1] - 1 {
+            let rows: Vec<_> = copies
+                .iter()
+                .enumerate()
+                .filter(|&(slot, &i)| !solo(slot, i) && pos < LENGTHS[i] - 1)
+                .map(|(slot, &i)| (slot, pos, ids[i][pos]))
+                .collect();
+            engine.batch(&rows, false)?;
+        }
+        let row = |slot: usize, i: usize, step: usize| {
+            let pos = LENGTHS[i] - 1 + step;
+            (slot, pos, ids[i][pos])
+        };
+        let mut mixed = Vec::new();
+        for step in 0..STEPS {
+            let rows: Vec<_> = (0..SLOTS).map(|i| row(i, i, step)).collect();
+            let forward = engine.batch(&rows, true)?;
+            let rows: Vec<_> = (0..SLOTS).map(|j| row(SLOTS + j, order[j], step)).collect();
+            let shuffled = engine.batch(&rows, true)?;
+            for (j, &i) in order.iter().enumerate() {
+                if shuffled[j] != forward[i] {
+                    failures.push(format!(
+                        "{format} n={} step {step}: row order changes {} to {}",
+                        LENGTHS[i], forward[i], shuffled[j]
+                    ));
+                }
+            }
+            for i in 0..SLOTS {
+                let alone = engine.batch(&[row(2 * SLOTS + i, i, step)], true)?[0];
+                if alone != forward[i] {
+                    failures.push(format!(
+                        "{format} n={} step {step}: alone {alone}, in the batch {}",
+                        LENGTHS[i], forward[i]
+                    ));
+                }
+            }
+            mixed.push(forward);
+        }
+        trace.extend(mixed.concat());
+    }
+    if let Ok(path) = env::var("LENGTHS_TRACE") {
+        fs::write(path, format!("{trace:?}"))?;
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
