@@ -214,6 +214,14 @@ fn concat_rows<const N: usize>(parts: [&Tensor; N]) -> Tensor {
     }
 }
 
+// Captured graphs kept for reuse. Under changing load the row count wanders over
+// a few dozen values; 64 graphs replayed 89-99% of the server's steps, and 128
+// no more than that. A graph takes about 1.4 MB of GPU and 2.6 MB of host memory.
+const GRAPHS: usize = 64;
+
+// What a captured graph fixes: sampling or prefill, the rows and the splits.
+type Shape = (bool, usize, usize);
+
 struct Op {
     split: Option<Split>,
     branch: bool,
@@ -228,9 +236,8 @@ pub struct Engine {
     context: Ctx,
     module: Module,
     allocations: Vec<DevicePtr>,
-    // Bound the cache to one prefill and one decode graph.
-    graphs: [((usize, usize), Ctx); 2],
-    previous: [(usize, usize); 2],
+    // The least recently used graph comes first.
+    graphs: Vec<(Shape, Ctx)>,
     branch: Ctx,
     fence: Ctx,
     capture: Ctx,
@@ -250,10 +257,8 @@ impl Drop for Engine {
         unsafe {
             let _ = (self.driver.ctx_set_current)(self.context);
             let _ = (self.driver.ctx_sync)();
-            for (_, exec) in self.graphs {
-                if !exec.is_null() {
-                    (self.driver.exec_destroy)(exec);
-                }
+            for &(_, exec) in &self.graphs {
+                (self.driver.exec_destroy)(exec);
             }
             if !self.fence.is_null() {
                 (self.driver.event_destroy)(self.fence);
@@ -435,8 +440,7 @@ impl Engine {
         let fp16 = args.cuda_fp16;
         let tensor = major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
-            graphs: [((0, 0), ptr::null_mut()); 2],
-            previous: [(0, 0); 2],
+            graphs: Vec::with_capacity(GRAPHS),
             branch: ptr::null_mut(),
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
@@ -750,15 +754,11 @@ impl Engine {
             } else {
                 self.prefill_end
             };
-            let mode = sample as usize;
             // A graph fixes the grids, so the split count is fixed for the
             // whole chunk and is part of the cache key.
             let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
             let splits = attention_splits(rows.len(), longest);
-            let shape = (rows.len(), splits);
-            let (cached, exec) = self.graphs[mode];
-            let stable = self.previous[mode] == shape;
-            self.previous[mode] = shape;
+            let shape = (sample, rows.len(), splits);
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
                 for op in &mut self.ops[..end] {
@@ -813,43 +813,50 @@ impl Engine {
                 Ok(())
             };
             let mut dispatch = dispatch;
-            if cached == shape {
-                check((self.driver.replay)(exec, ptr::null_mut()), "graph replay")?;
-            } else if stable && !self.capture.is_null() {
-                // Capture only repeated shapes. Replay on the default stream so
-                // synchronous metadata and result copies remain ordered.
+            let mut graph = None;
+            if let Some(i) = self.graphs.iter().position(|g| g.0 == shape) {
+                let used = self.graphs.remove(i);
+                self.graphs.push(used);
+                graph = Some(used.1);
+            } else if !self.capture.is_null() {
+                // Capture a shape on first sight: most come back, and a capture
+                // costs less than two steps without a graph. Replay on the default
+                // stream so synchronous metadata and result copies remain ordered.
                 check((self.driver.begin)(self.capture, 1), "begin capture")?;
                 let launched = dispatch(self.capture);
-                let mut graph = ptr::null_mut();
-                let ended = (self.driver.end)(self.capture, &mut graph);
-                let mut next = ptr::null_mut();
+                let mut captured = ptr::null_mut();
+                let ended = (self.driver.end)(self.capture, &mut captured);
+                let mut exec = ptr::null_mut();
                 let built = launched
                     .and_then(|_| check(ended, "end capture"))
-                    .and_then(|_| {
-                        check(
-                            (self.driver.instantiate)(&mut next, graph, 0),
-                            "instantiate",
-                        )
-                    });
-                if !graph.is_null() {
-                    (self.driver.graph_destroy)(graph);
+                    .map(|_| (self.driver.instantiate)(&mut exec, captured, 0));
+                if !captured.is_null() {
+                    (self.driver.graph_destroy)(captured);
                 }
-                built?;
-                if !exec.is_null() {
-                    (self.driver.exec_destroy)(exec);
+                match built? {
+                    // Graphs only save time: free them all and run without one.
+                    OUT_OF_MEMORY => {
+                        for (_, exec) in self.graphs.drain(..) {
+                            (self.driver.exec_destroy)(exec);
+                        }
+                    }
+                    code => {
+                        check(code, "instantiate")?;
+                        if self.graphs.len() == GRAPHS {
+                            (self.driver.exec_destroy)(self.graphs.remove(0).1);
+                        }
+                        self.graphs.push((shape, exec));
+                        graph = Some(exec);
+                    }
                 }
-                self.graphs[mode] = (shape, next);
-                check((self.driver.replay)(next, ptr::null_mut()), "graph launch")?;
-            } else {
-                dispatch(ptr::null_mut())?;
             }
             // The default stream orders replays without a host round trip.
-            for _ in 1..steps {
-                let (cached, graph) = self.graphs[mode];
-                if cached == shape {
-                    check((self.driver.replay)(graph, ptr::null_mut()), "chunk replay")?;
-                } else {
-                    dispatch(ptr::null_mut())?;
+            for _ in 0..steps {
+                match graph {
+                    Some(exec) => {
+                        check((self.driver.replay)(exec, ptr::null_mut()), "graph replay")?
+                    }
+                    None => dispatch(ptr::null_mut())?,
                 }
             }
             let mut out = vec![0i32; rows.len() * steps];

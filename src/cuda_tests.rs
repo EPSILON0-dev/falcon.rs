@@ -142,6 +142,34 @@ fn cuda_large_batch() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// More batch widths than the graph cache holds, then the same widths again,
+/// sampling and not: every replayed or evicted shape must run all its rows.
+#[test]
+#[ignore = "requires local GGUF and CUDA"]
+fn cuda_graph_cache() -> Result<(), Box<dyn Error>> {
+    const SLOTS: usize = 96;
+    let model = gguf::load(&fs::read(model_path()?)?)?;
+    let args = cli::Args::try_parse_from([
+        "falconrs",
+        "--runtime",
+        "cuda",
+        "--turbo",
+        "--context-length",
+        "16",
+    ])?;
+    let mut engine = cuda::Engine::from_args(&model.weights, SLOTS, 0, &args)?;
+    // At position zero a prediction depends only on the token.
+    let rows: Vec<_> = (0..SLOTS).map(|i| (i, 0, 500 + i % 5)).collect();
+    let expected = engine.batch(&rows, true)?;
+    let widths = (1..=80).chain((1..=80).rev()).chain([3, 90, 3, 90]);
+    for (step, width) in widths.enumerate() {
+        engine.batch(&rows[SLOTS - width..], false)?;
+        let tokens = engine.batch(&rows[..width], true)?;
+        assert_eq!(tokens, expected[..width], "step {step}, width {width}");
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "CUDA teacher-forced comparison; set TRACE to the output path"]
 fn state_precision_trace() {

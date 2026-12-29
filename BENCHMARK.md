@@ -68,8 +68,9 @@ HTTP with 256 simultaneous requests of 32 tokens each measured 20705
 tokens/s including prefill and transport. Median first-token latency was 116 ms.
 
 Turbo enables fast normalization, INT8 recurrent state and parallel CUDA
-graphs. Graphs cache one prefill and one decode plan. New batch widths run
-sequentially until repeated. The parallel plan overlaps attention and Mamba.
+graphs. The 64 most recently used graphs are kept, one per batch width, split
+count and prefill or sampling step, and a new shape is captured the first time
+it appears. The parallel plan overlaps attention and Mamba.
 All 16384 token IDs matched sequential INT8 in the comparison run.
 
 ## Precision checks
