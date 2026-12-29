@@ -202,12 +202,15 @@ struct Split {
 // longest row and about 1024 blocks in all. With 256 rows every SM already has
 // six blocks and splitting did not pay (tuned on an RTX 5080, 84 SMs). Powers of
 // two keep the splits, and with them the captured graph, stable as rows grow.
-fn attention_splits(rows: usize, longest: usize) -> usize {
-    if rows >= 256 {
+// An INT8 block holds less in registers and kept gaining up to about 8192 blocks,
+// also with 256 rows.
+fn attention_splits(rows: usize, longest: usize, int8: bool) -> usize {
+    let (blocks, most_rows) = if int8 { (8192, 256) } else { (1024, 255) };
+    if rows > most_rows {
         return 1;
     }
     let tiles = longest.div_ceil(ATTENTION_TILE).next_power_of_two();
-    tiles.min(1 << (1024 / (2 * rows)).ilog2())
+    tiles.min(1 << (blocks / (2 * rows)).ilog2())
 }
 
 // The matrix whose rows are those of the parts, one after another.
@@ -261,6 +264,7 @@ pub struct Engine {
     result: DevicePtr,
     capacity: usize,
     context_len: usize,
+    kv_int8: bool,
     pos: usize,
 }
 
@@ -501,6 +505,7 @@ impl Engine {
             result: 0,
             capacity,
             context_len: args.context_length as usize,
+            kv_int8: args.kv_cache_format == Some(crate::cli::Format::Int8),
             pos: 0,
         };
         let int8 = args.kv_cache_format == Some(crate::cli::Format::Int8);
@@ -851,7 +856,7 @@ impl Engine {
             // A graph fixes the grids, so the split count is fixed for the
             // whole chunk and is part of the cache key.
             let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
-            let splits = attention_splits(rows.len(), longest);
+            let splits = attention_splits(rows.len(), longest, self.kv_int8);
             let shape = (sample, rows.len(), splits);
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
