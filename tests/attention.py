@@ -81,9 +81,9 @@ def compile_kernel(path, arch, context, int8):
     with open(path) as file:
         source = file.read()
     # Keep the FP32 value that store_activation would quantize.
-    store = "DEVICE void store_activation(float v, int i, char *out, float *scales) {"
+    store = "DEVICE void store_activation(float v, int i, char *out, float *scales, size_t row = ROW) {"
     assert store in source, f"{path}: store_activation has changed, adapt {__file__}"
-    source = source.replace(store, store + "\n    ((float *)out)[ROW * ActivationStride + i] = v;\n    return;")
+    source = source.replace(store, store + "\n    ((float *)out)[row * ActivationStride + i] = v;\n    return;")
     # Row strides and sizes come from the source's own constants. rotary steps
     # its q, k and v by one row each.
     rotary = source.split("KERNEL void rotary(", 1)[1].split("\nKERNEL ", 1)[0]
