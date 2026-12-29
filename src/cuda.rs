@@ -608,40 +608,48 @@ impl Engine {
             self.module = self.modules[usize::from(mx_in) + 2 * usize::from(mx_out)];
         }
     }
-    fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
-        let mut args = args.to_vec();
-        // A block of most kernels has up to 128 threads and the grid covers width.
-        let layout = |width: usize| {
-            let block = (1 << width.trailing_zeros()).min(128);
-            (width / block, block)
-        };
-        let (name, (grid, block), tile) = if let Some(epilogue) = name.strip_prefix("gemm") {
-            // Projection kernels fix the number of 32-column blocks by name.
-            let blocks = args.remove(4);
-            if self.tensor {
-                // A warp computes eight outputs of each of its 16 rows.
-                let width = (width * 4).next_multiple_of(128);
-                (format!("tensor{epilogue}{blocks}"), layout(width), 16)
-            } else {
-                // One thread per 32-column block and output column of the block;
-                // with swiglu, for each of its two projections.
-                let (cols, projections) = if epilogue.is_empty() { (8, 1) } else { (32, 2) };
-                (
-                    format!("gemm{epilogue}{blocks}"),
-                    (width / cols, cols * blocks as usize * projections),
-                    tile,
-                )
-            }
+    // A block of most kernels has up to 128 threads and the grid covers width.
+    fn layout(width: usize) -> (usize, usize) {
+        let block = (1 << width.trailing_zeros()).min(128);
+        (width / block, block)
+    }
+    // A projection of `blocks` 32-column blocks to `width` outputs per row, with
+    // the epilogue "" or "_swiglu". Its kernels fix the number of blocks by name.
+    fn gemm(&mut self, epilogue: &str, blocks: usize, width: usize, args: &[u64]) -> Result<()> {
+        let (name, shape, tile) = if self.tensor {
+            // A warp computes eight outputs of each of its 16 rows.
+            let width = (width * 4).next_multiple_of(128);
+            (format!("tensor{epilogue}{blocks}"), Self::layout(width), 16)
         } else {
-            // norm_pack is one block per row, one thread per channel.
-            let shape = if name == "norm_pack" {
-                (1, width)
-            } else {
-                layout(width)
-            };
-            (name.to_string(), shape, tile)
+            // One thread per 32-column block and output column of the block;
+            // with swiglu, for each of its two projections.
+            let (cols, projections) = if epilogue.is_empty() { (8, 1) } else { (32, 2) };
+            (
+                format!("gemm{epilogue}{blocks}"),
+                (width / cols, cols * blocks * projections),
+                4,
+            )
         };
-        let function = self.function(&name)?;
+        self.push(&name, shape, tile, args)
+    }
+    // Every other kernel.
+    fn op(&mut self, name: &str, width: usize, args: &[u64]) -> Result<()> {
+        // norm_pack is one block per row, one thread per channel.
+        let shape = if name == "norm_pack" {
+            (1, width)
+        } else {
+            Self::layout(width)
+        };
+        self.push(name, shape, 1, args)
+    }
+    fn push(
+        &mut self,
+        name: &str,
+        (grid, block): (usize, usize),
+        tile: usize,
+        args: &[u64],
+    ) -> Result<()> {
+        let function = self.function(name)?;
         self.ops.push(Op {
             split: None,
             branch: false,
@@ -650,7 +658,7 @@ impl Engine {
             grid,
             block,
             tile,
-            args,
+            args: args.to_vec(),
         });
         Ok(())
     }
@@ -916,7 +924,7 @@ impl Engine {
                 self.zeros(($n) * c)?
             };
         }
-        macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, 1, &[$($arg as u64),+])? } }
+        macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, &[$($arg as u64),+])? } }
         macro_rules! proj {
             ($mx:expr,$weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
                 let (q, d) = if $mx {
@@ -925,12 +933,8 @@ impl Engine {
                     self.matrix($weight, $rows, $cols)?
                 };
                 self.use_formats($mx, false);
-                self.op(
-                    "gemm",
-                    $rows as usize,
-                    4,
-                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows as u64],
-                )?;
+                let args = [q, d, $a, $s, $dst, meta, $rows as u64];
+                self.gemm("", $cols / 32, $rows as usize, &args)?;
             }};
         }
         let mx = self.mxfp8;
@@ -1080,8 +1084,8 @@ impl Engine {
                 self.matrix(&fused, 1536, 512)?
             };
             self.use_formats(mx.up, mx.down);
-            let args = [q, d, a, s, 16, ma, ms, meta, 1536];
-            self.op("gemm_swiglu", 768, 4, &args)?;
+            let args = [q, d, a, s, ma, ms, meta, 1536];
+            self.gemm("_swiglu", 16, 768, &args)?;
             proj!(mx.down, weight("ffn_down.weight"), 512, 768, down, ma, ms);
         }
         self.prefill_end = self.ops.len();
@@ -1100,12 +1104,8 @@ impl Engine {
         {
             self.logits = logits;
         }
-        self.op(
-            "gemm",
-            32768,
-            4,
-            &[head, head_scale, a, s, 16, logits, meta, 32768],
-        )?;
+        let args = [head, head_scale, a, s, logits, meta, 32768];
+        self.gemm("", 16, 32768, &args)?;
         op!("greedy", 128, logits, self.result, meta);
         Ok(())
     }
