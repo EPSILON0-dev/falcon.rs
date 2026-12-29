@@ -5,7 +5,7 @@ use crate::{
     gguf::{Tensor, Weights},
 };
 use std::{
-    ffi::{c_char, c_int, c_uint, c_void, CString},
+    ffi::{CString, c_char, c_int, c_uint, c_void},
     ptr,
     sync::Arc,
 };
@@ -179,6 +179,7 @@ pub struct Engine {
     branch: Ctx,
     fence: Ctx,
     capture: Ctx,
+    megakernel: bool,
     tensor: bool,
     fp16: bool,
     ops: Vec<Op>,
@@ -343,13 +344,14 @@ impl Engine {
             )?;
         }
         let fp16 = args.cuda_fp16;
-        let tensor = major >= 8 && (capacity >= 16 || fp16);
+        let tensor = !args.megakernel && major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
             graphs: [(0, ptr::null_mut()); 2],
             previous: [0; 2],
             branch: ptr::null_mut(),
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
+            megakernel: args.megakernel,
             tensor,
             fp16,
             driver,
@@ -390,6 +392,13 @@ impl Engine {
         let output = base.join("kernels.ptx");
         std::fs::write(&source, include_str!("../kernels/cuda/falcon.cu"))
             .map_err(|e| e.to_string())?;
+        if args.megakernel {
+            std::fs::write(
+                base.join("megakernel.cuh"),
+                include_str!("../kernels/cuda/megakernel.cuh"),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let i8_state = args.turbo || args.cuda_i8;
         let half_state = args.turbo || args.cuda_fast;
         let compile = std::process::Command::new("clang++")
@@ -409,6 +418,7 @@ impl Engine {
                 "-S",
             ])
             .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
+            .arg(format!("-DMEGA={}", u8::from(args.megakernel)))
             .arg(format!("-DTENSOR={}", u8::from(tensor)))
             .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
             .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
@@ -444,6 +454,9 @@ impl Engine {
                 .unwrap_or("NVIDIA GPU")
         );
         engine.setup(w, int8, half_state, i8_state)?;
+        if args.megakernel {
+            return Ok(engine);
+        }
         if args.turbo || args.cuda_graphs || args.cuda_parallel {
             unsafe {
                 check(
@@ -464,17 +477,25 @@ impl Engine {
         Ok(engine)
     }
     fn setup(&mut self, w: &Weights, int8: bool, half_state: bool, i8_state: bool) -> Result<()> {
+        let mega = self.megakernel;
         let c = self.capacity;
         let context = self.context_len;
         self.meta = self.alloc(c * 5 * 4, None)?;
         self.result = self.alloc(c * 64 * 4, None)?;
         let meta = self.meta;
-        macro_rules! z {
+        macro_rules! scratch {
             ($n:expr) => {
-                self.zeros(($n) * c)?
+                if mega { 0 } else { self.zeros(($n) * c)? }
             };
         }
-        macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, 1, &[$($arg as u64),+])? } }
+        let mut projections = Vec::new();
+        macro_rules! op {
+            ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => {
+                if !mega {
+                    self.op($name, $width, 1, &[$($arg as u64),+])?;
+                }
+            };
+        }
         macro_rules! proj {
             ($weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
                 proj!([($weight, $rows)], $cols, $dst, $a, $s);
@@ -482,34 +503,38 @@ impl Engine {
             ([$(($weight:expr, $rows:expr)),+], $cols:expr, $dst:expr, $a:expr, $s:expr) => {{
                 let rows = 0usize $(+ $rows)+;
                 let (q, d) = self.matrix(&[$(($weight, $rows)),+], $cols)?;
-                self.op(
-                    "gemm",
-                    rows.next_multiple_of(128),
-                    4,
-                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, rows as u64],
-                )?;
+                if mega {
+                    projections.extend([q, d]);
+                } else {
+                    self.op(
+                        "gemm",
+                        rows.next_multiple_of(128),
+                        4,
+                        &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, rows as u64],
+                    )?;
+                }
             }};
         }
-        let x = z!(512);
-        let qkv = z!(768);
-        let scores = z!(context * 8);
-        let att_out = z!(512);
-        let input = z!(1688);
-        let conv = z!(896);
-        let m_out = z!(512);
-        let up_gate = z!(1536);
-        let down = z!(512);
+        let x = scratch!(512);
+        let qkv = scratch!(768);
+        let scores = self.zeros(c * context * 8)?;
+        let att_out = scratch!(512);
+        let input = scratch!(1688);
+        let conv = scratch!(896);
+        let m_out = scratch!(512);
+        let up_gate = scratch!(1536);
+        let down = scratch!(512);
         // Both GEMMs read complete activation tiles and mask their stores.
-        let ma = self.alloc(
-            if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
-            None,
-        )?;
-        let ms = self.zeros(24 * c.next_multiple_of(16))?;
-        let a = self.alloc(
-            if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
-            None,
-        )?;
-        let s = self.zeros(24 * c.next_multiple_of(16))?;
+        let mut activation = || -> Result<_> {
+            if mega {
+                return Ok((0, 0));
+            }
+            let rows = c.next_multiple_of(16);
+            let bytes = if self.fp16 { 1536 } else { 768 };
+            Ok((self.alloc(bytes * rows, None)?, self.zeros(24 * rows)?))
+        };
+        let (ma, ms) = activation()?;
+        let (a, s) = activation()?;
         let mut table = vec![0f32; context * 64];
         for pos in 0..context {
             for i in 0..32 {
@@ -521,6 +546,7 @@ impl Engine {
         let rope = self.floats(&table)?;
         let (embedding, embedding_scale) = self.matrix(&[(&w["token_embd.weight"], 32768)], 512)?;
         op!("embed", 512, meta, embedding, embedding_scale, x);
+        let mut layers = Vec::new();
         for i in 0..24 {
             let weight = |name: &str| &w[&format!("blk.{i}.{name}")];
             let norm_w = self.floats(&weight("attn_norm.weight").floats)?;
@@ -558,7 +584,7 @@ impl Engine {
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
             }
-            let history = z!(896 * 4);
+            let history = self.zeros(c * 896 * 4)?;
             let conv_w = self.floats(&weight("ssm_conv1d.weight").floats)?;
             let conv_b = self.floats(&weight("ssm_conv1d.bias").floats)?;
             op!("conv", 896, meta, input, history, conv_w, conv_b, conv);
@@ -576,13 +602,17 @@ impl Engine {
             let dt = self.floats(&weight("ssm_dt.bias").floats)?;
             let decay = self.floats(&weight("ssm_a").floats)?;
             let skip = self.floats(&weight("ssm_d").floats)?;
-            op!("mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms);
+            op!(
+                "mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms
+            );
             proj!(weight("ssm_out.weight"), 512, 768, m_out, ma, ms);
 
             let ffn_norm = self.floats(&weight("ffn_norm").floats)?;
             op!("norm_pack", 128, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
-            self.ops.last_mut().unwrap().join = true;
+            if !mega {
+                self.ops.last_mut().unwrap().join = true;
+            }
             proj!(
                 [
                     (weight("ffn_up.weight"), 768),
@@ -595,10 +625,37 @@ impl Engine {
             );
             op!("swiglu", 768, up_gate, a, s);
             proj!(weight("ffn_down.weight"), 512, 768, down, a, s);
+            if mega {
+                // Matches Layer in megakernel.cuh, with projections in execution order.
+                assert_eq!(projections.len(), 12);
+                layers.extend([
+                    norm_w, keys, values, history, conv_w, conv_b, state, dt, decay, skip, ffn_norm,
+                ]);
+                layers.append(&mut projections);
+            }
         }
         self.prefill_end = self.ops.len();
-        let logits = z!(32768);
+        let logits = scratch!(32768);
         let final_norm = self.floats(&w["output_norm.weight"].floats)?;
+        if mega {
+            let table = self.alloc(layers.len() * 8, Some(layers.as_ptr().cast()))?;
+            return self.op(
+                "megakernel",
+                256,
+                1,
+                &[
+                    meta,
+                    self.result,
+                    embedding,
+                    embedding_scale,
+                    rope,
+                    table,
+                    final_norm,
+                    scores,
+                    0,
+                ],
+            );
+        }
         op!("norm_pack", 128, x, final_norm, down, down, 1, a, s);
         self.op(
             "gemm",
@@ -660,7 +717,11 @@ impl Engine {
                 (self.driver.copy_in)(self.meta, meta.as_ptr().cast(), meta.len() * 4),
                 "metadata upload",
             )?;
-            let end = if sample {
+            let mega = self.megakernel;
+            if mega {
+                *self.ops[0].args.last_mut().unwrap() = sample as u64;
+            }
+            let end = if sample || mega {
                 self.ops.len()
             } else {
                 self.prefill_end
@@ -692,7 +753,11 @@ impl Engine {
                     for (p, arg) in params[..op.args.len()].iter_mut().zip(&mut op.args) {
                         *p = (arg as *mut u64).cast();
                     }
-                    let block = (op.width & op.width.wrapping_neg()).min(128);
+                    let block = if mega {
+                        256
+                    } else {
+                        (op.width & op.width.wrapping_neg()).min(128)
+                    };
                     check(
                         (self.driver.launch)(
                             op.function,

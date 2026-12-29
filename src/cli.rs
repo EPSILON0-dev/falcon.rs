@@ -77,6 +77,9 @@ pub struct Args {
     /// CUDA fast + INT8 state + parallel graphs. Defaults to 256 slots and 2K context.
     #[arg(long, help_heading = "CUDA")]
     pub turbo: bool,
+    /// Experimental single CUDA launch per token, one block per stream (Q8 DP4A).
+    #[arg(long, help_heading = "CUDA", conflicts_with_all = ["cuda_fp16", "cuda_async", "cuda_parallel", "cuda_graphs"])]
+    pub megakernel: bool,
     /// Use FP16 Mamba state and parallel normalization. May change generated text.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_fast: bool,
@@ -104,6 +107,7 @@ impl Args {
         use Runtime::*;
         let runtime = if self.cpu { Some(Cpu) } else { self.runtime };
         let cuda_flags = self.turbo
+            || self.megakernel
             || self.cuda_fast
             || self.cuda_i8
             || self.cuda_graphs

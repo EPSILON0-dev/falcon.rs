@@ -136,3 +136,28 @@ fn cuda_fp16_key_tiles_match_linear_layout() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires local GGUF and CUDA"]
+fn megakernel_matches_staged_decode() -> Result<(), Box<dyn Error>> {
+    let model = gguf::load(&fs::read(model_path()?)?)?;
+    for format in ["fp16", "int8"] {
+        let mut args =
+            cli::Args::try_parse_from(["falconrs", "--turbo", "--kv-cache-format", format])?;
+        let mut staged = cuda::Engine::from_args(&model.weights, 16, 0, &args)?;
+        args.megakernel = true;
+        let mut fused = cuda::Engine::from_args(&model.weights, 16, 0, &args)?;
+        for engine in [&mut staged, &mut fused] {
+            engine.batch(&[(15, 0, 500), (2, 0, 501)], false)?;
+        }
+        // Reorder active slots, add a new stream and exercise device-side feedback.
+        let rows = [(2, 1, 600), (15, 1, 601), (7, 0, 602)];
+        assert_eq!(
+            fused.decode_chunk(&rows, 7)?,
+            staged.decode_chunk(&rows, 7)?
+        );
+        let reset = [(7, 0, 503), (15, 8, 504)];
+        assert_eq!(fused.batch(&reset, true)?, staged.batch(&reset, true)?);
+    }
+    Ok(())
+}

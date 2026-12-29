@@ -126,7 +126,20 @@ constexpr int WarpSize = 32, TileRows = 16, TileCols = 8;
 // ROW indexes compact scratch space. Slot survives batch reordering.
 enum MetaField { Token, Position, Slot, BatchSize, MetaWidth };
 // meta = [token, position, persistent slot, batch size] for each dense row.
+// In fused mode each CTA owns a single row of shared activations.
+#if MEGA
+#define ROW 0
+#define STAGE DEVICE
+#define CHANNEL , int channel
+#define INDEX channel
+constexpr int BlockSize = 256;
+#else
 #define ROW get_global_id(1)
+#define STAGE KERNEL
+#define CHANNEL
+#define INDEX get_global_id(0)
+constexpr int BlockSize = 128;
+#endif
 #define HEAD_WORDS (KV_INT8 ? HeadWidth / 2 + 1 : HeadWidth)
 #define KV_STRIDE (2 * HEAD_WORDS)
 #define KV_OFFSET (meta[Slot] * CONTEXT * KV_STRIDE)
@@ -183,12 +196,12 @@ DEVICE void store_activation(float v, int i, char *out, float *scales) {
 }
 
 // One CTA per sequence. Apply pending residuals before normalization.
-KERNEL void norm_pack(float *x, const float *w, const float *left, const float *right, int mode,
+STAGE void norm_pack(float *x, const float *w, const float *left, const float *right, int mode,
                       char *out, float *scales) {
     x += ROW * ModelWidth;
     int lane = reg_tid_x();
     if (mode) {
-        for (int i = lane; i < ModelWidth; i += 128) {
+        for (int i = lane; i < ModelWidth; i += BlockSize) {
             int k = ROW * ModelWidth + i;
             x[i] += mode == 2 ? left[k] + right[k] : left[k];
         }
@@ -216,7 +229,7 @@ KERNEL void norm_pack(float *x, const float *w, const float *left, const float *
             inv = 1.f / sqrt(sum / float(ModelWidth) + 1e-5f);
     }
     asm volatile("bar.sync 0;" ::: "memory");
-    for (int i = lane; i < ModelWidth; i += 128)
+    for (int i = lane; i < ModelWidth; i += BlockSize)
         store_activation(x[i] * inv * w[i], i, out, scales);
 }
 
@@ -362,15 +375,15 @@ DEVICE float read_kv(const half *src, int t, int channel) {
 }
 #endif
 
-KERNEL void rotary(const float *table, const int *meta, float *q,
-                   half *keys, half *values) {
+STAGE void rotary(const float *table, const int *meta, float *q,
+                   half *keys, half *values CHANNEL) {
     meta += ROW * MetaWidth;
     q += ROW * (ModelWidth + 2 * KvWidth);
     const float *k = q + ModelWidth;
     const float *v = k + KvWidth;
     keys += KV_OFFSET;
     values += KV_OFFSET;
-    int i = get_global_id(0), j = i / 32 * HeadWidth + i % 32, pos = meta[Position];
+    int i = INDEX, j = i / 32 * HeadWidth + i % 32, pos = meta[Position];
     float c = table[pos * HeadWidth + i % 32], s = table[pos * HeadWidth + 32 + i % 32];
     float a = q[j], b = q[j + 32];
     q[j] = a * c - b * s;
@@ -391,11 +404,11 @@ KERNEL void rotary(const float *table, const int *meta, float *q,
 }
 
 // Each head shares its softmax across the 64 value channels.
-KERNEL void attention(const int *meta, const float *q, const half *keys, const half *values,
+STAGE void attention(const int *meta, const float *q, const half *keys, const half *values,
                       float *scratch, char *out, float *scales) {
     // One warp owns a head through scoring, softmax and Q8 packing.
-    __attribute__((shared)) static float local_scores[4][SharedPositions];
-    __attribute__((shared)) static float denominator[4];
+    __attribute__((shared)) static float local_scores[BlockSize / 32][SharedPositions];
+    __attribute__((shared)) static float denominator[BlockSize / 32];
     meta += ROW * MetaWidth;
     q += ROW * (ModelWidth + 2 * KvWidth);
     keys += KV_OFFSET;
@@ -447,13 +460,13 @@ KERNEL void attention(const int *meta, const float *q, const half *keys, const h
     store_activation(hi, h * HeadWidth + lane + 32, out, scales);
 }
 
-KERNEL void conv(const int *meta, const float *input, float *history, const float *w,
-                 const float *bias, float *out) {
+STAGE void conv(const int *meta, const float *input, float *history, const float *w,
+                 const float *bias, float *out CHANNEL) {
     meta += ROW * MetaWidth;
     input += ROW * SsmInputWidth;
     out += ROW * ConvWidth;
     history += meta[Slot] * ConvWidth * 4;
-    int i = get_global_id(0);
+    int i = INDEX;
     history += i * 4;
     for (int j = 0; j < 3; ++j)
         history[j] = meta[Position] ? history[j + 1] : 0.f;
@@ -470,13 +483,13 @@ typedef half State;
 #else
 typedef float State;
 #endif
-KERNEL void mamba(const int *meta, const float *input, const float *xbc, State *state,
-                  const float *bias, const float *a, const float *d, char *out, float *scales) {
+STAGE void mamba(const int *meta, const float *input, const float *xbc, State *state,
+                  const float *bias, const float *a, const float *d, char *out, float *scales CHANNEL) {
     meta += ROW * MetaWidth;
     input += ROW * SsmInputWidth;
     xbc += ROW * ConvWidth;
 
-    int i = get_global_id(0), h = i / ChannelsPerHead;
+    int i = INDEX, h = i / ChannelsPerHead;
     float t = input[DeltaOffset + h] + bias[h];
     float delta = fmax(t, 0.f) + log1p(exp(-fabs(t)));
     float decay = exp(delta * a[h]), sum = 0;
@@ -519,10 +532,13 @@ KERNEL void mamba(const int *meta, const float *input, const float *xbc, State *
     store_activation((sum + xbc[i] * d[h]) * silu(input[i]), i, out, scales);
 }
 
-KERNEL void swiglu(const float *up, char *out, float *scales) {
-    int i = get_global_id(0), k = ROW * (2 * FfnWidth) + i;
+STAGE void swiglu(const float *up, char *out, float *scales CHANNEL) {
+    int i = INDEX, k = ROW * (2 * FfnWidth) + i;
     store_activation(up[k] * silu(up[k + FfnWidth]), i, out, scales);
 }
+#if MEGA
+#include "megakernel.cuh"
+#else
 // Four warps per stream. Equal logits select the last index.
 KERNEL void greedy(const float *logits, int *result, int *meta) {
     logits += ROW * VocabSize;
@@ -567,3 +583,4 @@ KERNEL void greedy(const float *logits, int *result, int *meta) {
         meta[ROW * MetaWidth + Position]++;
     }
 }
+#endif

@@ -152,3 +152,42 @@ default FP16 KV cache and `--sync-every 1`.
 | 1 | 291.53 | 36.83 |
 | 64 | 23124.76 | 2089.15 |
 | 256 | 34170.74 | 3934.92 |
+
+## Megakernel experiment
+
+Run `make benchmark-contexts BENCH_ARGS="--turbo --megakernel"` for all
+six cases. Run `cargo test --release megakernel_matches_staged_decode -- --ignored`
+to compare predictions after prefill, slot reordering, multi-step decode
+and slot reuse with both FP16 and INT8 KV caches.
+
+Each token step launches one grid with one 256-thread CUDA block per
+active stream. The block processes all 24 layers on one SM. CUDA schedules
+the blocks and can assign a different SM on the next step. There is no
+exclusive SM reservation. Prefill skips the output projection and argmax.
+Decode reduces logits inside the block. Shared memory holds activations
+and short attention scores. Above 256 positions the scores use global
+scratch. Weights, KV cache, convolution history and Mamba state stay in VRAM.
+
+With `--turbo`, both paths use INT8 Mamba state and parallel normalization.
+The fused path skips graph replay and uses Q8 DP4A at every batch size.
+The staged path uses DP4A at one stream and Tensor Cores at 64 and 256.
+The comparison therefore includes changes to weight reuse and projection
+throughput as well as launch overhead.
+
+For the Turbo build on the RTX 4060 Ti, the CUDA driver reported 181
+registers per thread, 38884 bytes of static shared memory per block and
+zero bytes of local memory per thread. At 256 threads the occupancy API
+reported a maximum of **one resident block per SM**.
+
+Aggregate decode tokens/s on RTX 4060 Ti, 2048 positions, FP16 KV cache,
+one run per configuration, 64 timed steps and default synchronization.
+All 41088 timed token IDs matched across the six paired runs.
+
+| Context | Streams | Turbo | Turbo + megakernel | Change |
+|---|---:|---:|---:|---:|
+| Short | 1 | 294.38 | 410.01 | +39.3% |
+| Short | 64 | 23142.77 | 10041.83 | -56.6% |
+| Short | 256 | 33938.77 | 10022.92 | -70.5% |
+| Nearly full | 1 | 36.34 | 37.70 | +3.7% |
+| Nearly full | 64 | 2084.28 | 1133.77 | -45.6% |
+| Nearly full | 256 | 3764.64 | 1131.47 | -69.9% |
