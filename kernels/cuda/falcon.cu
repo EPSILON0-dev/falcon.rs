@@ -267,9 +267,11 @@ DEVICE void stage(int *dst, const int *src, int lane) {
 #endif
 // A warp multiplies 16 streams by 8 output channels, applying both
 // FP32 scales after each 32-element integer dot product.
-KERNEL void tensor(const int *__restrict__ q, const float *__restrict__ d,
-                   const int *__restrict__ a, const float *__restrict__ s, int blocks,
-                   float *__restrict__ y, const int *__restrict__ meta, int stride) {
+// Blocks is a constant so that the loop unrolls fully. Its loads can then
+// overlap across blocks, while the accumulation order stays the same.
+template <int Blocks>
+DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
+                          const int *meta, int stride) {
     // A group of four lanes owns eight columns on two rows, eight rows apart.
     // Registers 0/1 hold the first row, 2/3 the second.
     int lane = reg_tid_x() % 32, rowInHalf = lane / 4, columnPair = lane % 4;
@@ -284,8 +286,8 @@ KERNEL void tensor(const int *__restrict__ q, const float *__restrict__ d,
     stage(buf[0], q + col * 8, lane);
 #endif
 #if FP16_PROJ
-#pragma unroll 4
-    for (int b = 0; b < blocks * 2; b++) {
+#pragma unroll
+    for (int b = 0; b < Blocks * 2; b++) {
         const int *x = a + (row + rowInHalf) * HalfWordsPerRow + b * 8 + columnPair;
         const int *w = q + (b * stride + col) * 8 + lane;
         asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -295,13 +297,13 @@ KERNEL void tensor(const int *__restrict__ q, const float *__restrict__ d,
               "r"(w[0]), "r"(w[32]));
     }
 #else
-#pragma unroll 4
-    for (int b = 0; b < blocks; ++b) {
+#pragma unroll
+    for (int b = 0; b < Blocks; ++b) {
         const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
 #if ASYNC_LOAD
-        if (b + 1 < blocks)
+        if (b + 1 < Blocks)
             stage(buf[(b + 1) % 2], q + ((b + 1) * stride + col) * 8, lane);
-        if (b + 1 < blocks)
+        if (b + 1 < Blocks)
             asm volatile("cp.async.wait_group 1;" ::: "memory");
         else
             asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -329,6 +331,16 @@ KERNEL void tensor(const int *__restrict__ q, const float *__restrict__ d,
             y[r * stride + col + 2 * columnPair + i % 2] = acc[i];
     }
 }
+
+// Engine::op picks the entry point by the number of 32-column blocks.
+#define TENSOR_KERNEL(blocks)                                                                      \
+    KERNEL void tensor##blocks(const int *__restrict__ q, const float *__restrict__ d,             \
+                               const int *__restrict__ a, const float *__restrict__ s,             \
+                               float *__restrict__ y, const int *__restrict__ meta, int stride) {  \
+        tensor_blocks<blocks>(q, d, a, s, y, meta, stride);                                        \
+    }
+TENSOR_KERNEL(16)
+TENSOR_KERNEL(24)
 
 #endif
 #if KV_INT8

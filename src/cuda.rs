@@ -293,10 +293,14 @@ impl Engine {
         ))
     }
     fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
+        let mut args = args.to_vec();
         let (name, width, tile) = if name == "gemm" && self.tensor {
-            ("tensor", (args[7] as usize * 4).next_multiple_of(128), 16)
+            // Tensor kernels fix the number of 32-column blocks by name.
+            let blocks = args.remove(4);
+            let width = (args[6] as usize * 4).next_multiple_of(128);
+            (format!("tensor{blocks}"), width, 16)
         } else {
-            (name, width, tile)
+            (name.to_string(), width, tile)
         };
         let mut f = ptr::null_mut();
         let name = CString::new(name).unwrap();
@@ -312,7 +316,7 @@ impl Engine {
             function: f,
             width,
             tile,
-            args: args.to_vec(),
+            args,
         });
         Ok(())
     }
