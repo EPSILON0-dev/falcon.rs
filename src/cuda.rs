@@ -170,6 +170,13 @@ fn gpu_arch(major: i32, minor: i32) -> i32 {
     newest.unwrap_or(GPU_ARCHS[0])
 }
 
+// Row widths of the fused per-layer projection [q | k | v | SSM input], as in
+// kernels/cuda/falcon.cu.
+const QUERY_WIDTH: usize = 512;
+const KV_WIDTH: usize = 128;
+const SSM_INPUT_WIDTH: usize = 1688;
+const PROJECTION_WIDTH: usize = QUERY_WIDTH + 2 * KV_WIDTH + SSM_INPUT_WIDTH;
+
 // Positions per attention tile and floats per tile partial, as in
 // kernels/cuda/falcon.cu.
 const ATTENTION_TILE: usize = 128;
@@ -196,6 +203,14 @@ fn attention_splits(rows: usize, longest: usize) -> usize {
     }
     let tiles = longest.div_ceil(ATTENTION_TILE).next_power_of_two();
     tiles.min(1 << (1024 / (2 * rows)).ilog2())
+}
+
+// The matrix whose rows are those of the parts, one after another.
+fn concat_rows<const N: usize>(parts: [&Tensor; N]) -> Tensor {
+    Tensor {
+        blocks: parts.iter().flat_map(|t| &t.blocks).copied().collect(),
+        ..Default::default()
+    }
 }
 
 struct Op {
@@ -546,18 +561,21 @@ impl Engine {
                     "gemm",
                     ($rows as usize).next_multiple_of(128),
                     4,
-                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows],
+                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows as u64],
                 )?;
             }};
         }
         let x = z!(512);
-        let q = z!(512);
-        let k = z!(128);
-        let v = z!(128);
+        // Each part is addressed by its first column in the fused projection.
+        let projected = z!(PROJECTION_WIDTH);
+        let part = |column: usize| projected + 4 * column as u64;
+        let q = part(0);
+        let k = part(QUERY_WIDTH);
+        let v = part(QUERY_WIDTH + KV_WIDTH);
+        let input = part(QUERY_WIDTH + 2 * KV_WIDTH);
         let att_out = z!(512);
         // Split-K attention: one partial per row, query head and tile.
         let partials = z!(8 * context.div_ceil(ATTENTION_TILE) * PARTIAL_FLOATS);
-        let input = z!(1688);
         let conv = z!(896);
         let m_out = z!(512);
         let up = z!(768);
@@ -599,14 +617,15 @@ impl Engine {
                 a,
                 s
             );
-            proj!(weight("attn_q.weight"), 512, 512, q, a, s);
-            proj!(weight("attn_k.weight"), 128, 512, k, a, s);
-            proj!(weight("attn_v.weight"), 128, 512, v, a, s);
-            proj!(weight("ssm_in.weight"), 1688, 512, input, a, s);
+            let fused = concat_rows(
+                ["attn_q", "attn_k", "attn_v", "ssm_in"]
+                    .map(|name| weight(&format!("{name}.weight"))),
+            );
+            proj!(&fused, PROJECTION_WIDTH, 512, projected, a, s);
             let kv_words = context * if int8 { 66 } else { 128 };
             let keys = self.alloc(kv_words * c * 2, None)?;
             let values = self.alloc(kv_words * c * 2, None)?;
-            // Fork after all projections have consumed the normalized input.
+            // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
             op!("rotary", 256, rope, meta, q, k, v, keys, values);
             op!("attention", 256, meta, q, keys, values, a, s);

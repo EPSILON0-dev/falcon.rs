@@ -117,6 +117,10 @@ constexpr int ConvWidth = COffset + StateSize, DeltaOffset = GateWidth + ConvWid
 constexpr int SsmInputWidth = DeltaOffset + Channels / ChannelsPerHead;
 constexpr int QuantizedStateBytes = StateSize + sizeof(float);
 
+// One projection per layer writes [q | k | v | SSM input] for every row. Each
+// consumer gets a pointer to its part and steps over the whole row.
+constexpr int ProjectionStride = ModelWidth + 2 * KvWidth + SsmInputWidth;
+
 // Packed activations use the widest input stride, even for narrow projections.
 // A word is a 32-bit register containing four signed bytes or two FP16 values.
 constexpr int ActivationStride = FfnWidth, ScalesPerRow = ActivationStride / 32;
@@ -406,9 +410,9 @@ KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta
                    float *__restrict__ q, const float *__restrict__ k, const float *__restrict__ v,
                    half *__restrict__ keys, half *__restrict__ values) {
     meta += ROW * MetaWidth;
-    q += ROW * ModelWidth;
-    k += ROW * KvWidth;
-    v += ROW * KvWidth;
+    q += ROW * ProjectionStride;
+    k += ROW * ProjectionStride;
+    v += ROW * ProjectionStride;
     keys += KV_OFFSET;
     values += KV_OFFSET;
     int i = get_global_id(0), j = i / 32 * HeadWidth + i % 32, pos = meta[Position];
@@ -663,7 +667,7 @@ DEVICE void attend(TileMemory &memory, const int *meta, const float *q, const ha
     }
     keys += KV_OFFSET + group * HEAD_WORDS;
     values += KV_OFFSET + group * HEAD_WORDS;
-    q += ROW * ModelWidth + head * HeadWidth;
+    q += ROW * ProjectionStride + head * HeadWidth;
     for (int i = t; i < QueriesPerKv * HeadWidth; i += Tile)
         memory.q[i % HeadWidth][i / HeadWidth] = q[i];
     asm volatile("bar.sync 0;" ::: "memory");
@@ -742,7 +746,7 @@ KERNEL void conv(const int *__restrict__ meta, const float *__restrict__ input,
                  float *__restrict__ history, const float *__restrict__ w,
                  const float *__restrict__ bias, float *__restrict__ out) {
     meta += ROW * MetaWidth;
-    input += ROW * SsmInputWidth;
+    input += ROW * ProjectionStride;
     out += ROW * ConvWidth;
     history += meta[Slot] * ConvWidth * 4;
     int i = get_global_id(0);
@@ -780,7 +784,7 @@ KERNEL void mamba(const int *__restrict__ meta, const float *__restrict__ input,
                   const float *__restrict__ bias, const float *__restrict__ a,
                   const float *__restrict__ d, char *__restrict__ out, float *__restrict__ scales) {
     meta += ROW * MetaWidth;
-    input += ROW * SsmInputWidth;
+    input += ROW * ProjectionStride;
     xbc += ROW * ConvWidth;
 
     int i = get_global_id(0), h = i / ChannelsPerHead;
