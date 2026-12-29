@@ -433,8 +433,8 @@ KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta
 #else
     if (i < HeadWidth) {
         int p = pos * KvWidth + j;
-        vstore_half(k[j] * c - k[j + 32] * s, j * CONTEXT + pos, keys);
-        vstore_half(k[j] * s + k[j + 32] * c, (j + 32) * CONTEXT + pos, keys);
+        vstore_half(k[j] * c - k[j + 32] * s, p, keys);
+        vstore_half(k[j] * s + k[j + 32] * c, p + 32, keys);
         vstore_half(v[j], p, values);
         vstore_half(v[j + 32], p + 32, values);
     }
@@ -465,12 +465,7 @@ KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
 // The unrolled loads overlap; the additions keep their order.
 #pragma unroll 16
         for (int i = 0; i < HeadWidth; ++i)
-#if KV_INT8
             sum += q[h * HeadWidth + i] * read_kv(keys, t, offset + i);
-#else
-            sum += q[h * HeadWidth + i] * vload_half((offset + i) * CONTEXT + t, keys);
-#endif
-
         scores[t] = sum / 8.f;
         peak = fmax(peak, scores[t]);
     }
