@@ -596,10 +596,7 @@ fn log_softmax(logits: &[f32]) -> (Vec<f64>, usize) {
     let peak = f64::from(logits[best]);
     let total: f64 = logits.iter().map(|&v| (f64::from(v) - peak).exp()).sum();
     let shift = peak + total.ln();
-    (
-        logits.iter().map(|&v| f64::from(v) - shift).collect(),
-        best,
-    )
+    (logits.iter().map(|&v| f64::from(v) - shift).collect(), best)
 }
 
 impl Difference {
