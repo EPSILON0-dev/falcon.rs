@@ -442,8 +442,9 @@ typedef float Scales __attribute__((ext_vector_type(2)));
         : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[32]), "r"(x[8 * Q8WordsPerRow + 32]),        \
           "r"(w[0]), "r"(w[32]), "r"(sa), "r"(sb))
 #endif
-// A warp multiplies 16 streams by 8 output channels, applying both
-// FP32 scales after each 32-element integer dot product.
+// A warp multiplies 16 streams by 8 output channels. With Q8 operands it applies
+// both FP32 scales after each 32-element integer dot product; FP16 operands have
+// none, and e4m3 operands are scaled inside the instruction.
 // Blocks is a constant so that the loop unrolls fully. Its loads can then
 // overlap across blocks, while the accumulation order stays the same.
 // A group of four lanes owns eight columns on two rows, eight rows apart.
@@ -548,7 +549,7 @@ DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const floa
 }
 
 // Projections are specialized by their number of 32-column blocks, a constant
-// that lets the loops unroll fully. Engine::op picks the entry point by name.
+// that lets the loops unroll fully. Engine::gemm picks the entry point by name.
 #define PROJECTION_KERNEL(kind, blocks)                                                            \
     KERNEL void kind##blocks(const int *__restrict__ q, const float *__restrict__ d,               \
                              const int *__restrict__ a, const float *__restrict__ s,               \
@@ -895,7 +896,7 @@ DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float
 // cached head and leave the partials for attention_merge; otherwise one CTA
 // folds them itself and writes the output.
 //
-// With Rope the block also does the work of rotary for its heads: it rotates its
+// With Rotate the block also does the work of rotary for its heads: it rotates its
 // queries while staging them and, if it reads the current position, caches that
 // key and value first. The few-row path saves a launch per layer this way.
 struct Rope {

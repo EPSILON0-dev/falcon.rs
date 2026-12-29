@@ -88,7 +88,7 @@ pub struct Args {
     /// Store Mamba state in INT8 (overrides FP16, can change output).
     #[arg(long, help_heading = "CUDA")]
     pub cuda_i8: bool,
-    /// Reuse GPU launch plans when the number of active streams stays constant.
+    /// Reuse captured GPU launch plans for steps with the same number of active streams.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_graphs: bool,
     /// Overlap attention and Mamba. Enables graph replay.

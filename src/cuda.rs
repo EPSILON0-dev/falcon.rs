@@ -952,7 +952,8 @@ impl Engine {
         let conv = z!(896);
         let m_out = z!(512);
         let down = z!(512);
-        // Both GEMMs read complete activation tiles and mask their stores.
+        // Packed activations: [a, s] for most kernels, [ma, ms] for mamba and the
+        // FFN. The tensor GEMMs read complete tiles of 16 rows.
         let ma = self.alloc(
             if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
             None,
