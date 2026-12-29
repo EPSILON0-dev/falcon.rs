@@ -757,6 +757,19 @@ KERNEL void conv(const int *__restrict__ meta, const float *__restrict__ input,
 }
 #if I8_STATE
 typedef signed char State;
+// A channel's 64 state bytes are read and written as four 16-byte chunks. They
+// are stored as [chunk][channel], so one access of a warp is contiguous.
+typedef unsigned StateChunk __attribute__((ext_vector_type(4)));
+constexpr int ChunkValues = sizeof(StateChunk), StateChunks = StateSize / ChunkValues;
+
+// The values of one chunk before quantization, from its slice of B. Both passes
+// of mamba compute them here, so they get the same bits.
+DEVICE void next_values(StateChunk chunk, float factor, float drive, const float *b,
+                        float (&v)[ChunkValues]) {
+#pragma unroll
+    for (int j = 0; j < ChunkValues; ++j)
+        v[j] = factor * (signed char)(chunk[j / 4] >> j % 4 * 8) + drive * b[j];
+}
 #elif HALF_STATE
 typedef half State;
 #else
@@ -778,22 +791,44 @@ KERNEL void mamba(const int *__restrict__ meta, const float *__restrict__ input,
     // A channel owns 64 recurrent values plus one FP32 scale.
     state += meta[Slot] * Channels * QuantizedStateBytes;
     float *scale = (float *)(state + Channels * StateSize) + i;
-    float factor = meta[Position] ? decay * *scale : 0.f;
-    float updated[StateSize], peak = 0.f;
+    StateChunk *chunks = (StateChunk *)state + i;
+    StateChunk old[StateChunks];
 #pragma unroll
-    for (int j = 0; j < StateSize; j++) {
-        float v = factor * state[j * Channels + i] + delta * xbc[i] * xbc[BOffset + j];
-        updated[j] = v;
-        peak = fmax(peak, fabs(v));
-        sum += v * xbc[COffset + j];
+    for (int n = 0; n < StateChunks; ++n)
+        old[n] = chunks[n * Channels];
+    // B and C are the same for every channel: the 128 threads of a block stage one copy.
+    __attribute__((shared)) static float bc[2 * StateSize];
+    bc[reg_tid_x()] = xbc[BOffset + reg_tid_x()];
+    asm volatile("bar.sync 0;" ::: "memory");
+    float factor = meta[Position] ? decay * *scale : 0.f, drive = delta * xbc[i];
+    // Two passes: the first finds the peak and the output, the second computes the
+    // values again and quantizes them. The compilers keep only part of the first
+    // pass in registers; making them recompute all of it was slower.
+    float peak = 0.f;
+#pragma unroll
+    for (int n = 0; n < StateChunks; ++n) {
+        float v[ChunkValues];
+        next_values(old[n], factor, drive, bc + n * ChunkValues, v);
+#pragma unroll
+        for (int j = 0; j < ChunkValues; ++j) {
+            peak = fmax(peak, fabs(v[j]));
+            sum += v[j] * bc[StateSize + n * ChunkValues + j];
+        }
     }
     *scale = peak / 127.f;
     float inv = peak == 0.f ? 0.f : 127.f / peak;
 #pragma unroll
-    for (int j = 0; j < StateSize; j++) {
-        int val;
-        asm("cvt.rni.s32.f32 %0, %1;" : "=r"(val) : "f"(updated[j] * inv));
-        state[j * Channels + i] = val;
+    for (int n = 0; n < StateChunks; ++n) {
+        float v[ChunkValues];
+        next_values(old[n], factor, drive, bc + n * ChunkValues, v);
+        StateChunk packed = {0, 0, 0, 0};
+#pragma unroll
+        for (int j = 0; j < ChunkValues; ++j) {
+            int val;
+            asm("cvt.rni.s32.f32 %0, %1;" : "=r"(val) : "f"(v[j] * inv));
+            packed[j / 4] |= (val & 255u) << j % 4 * 8;
+        }
+        chunks[n * Channels] = packed;
     }
 #else
     state += meta[Slot] * Channels * StateSize;
