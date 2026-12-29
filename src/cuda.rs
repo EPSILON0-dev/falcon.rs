@@ -17,7 +17,6 @@ type Module = *mut c_void;
 type Function = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
 const OUT_OF_MEMORY: CuResult = 2;
-
 struct Driver {
     event_create: unsafe extern "C" fn(*mut Ctx, u32) -> CuResult,
     event_destroy: unsafe extern "C" fn(Ctx) -> CuResult,
@@ -238,6 +237,9 @@ pub struct Engine {
     allocations: Vec<DevicePtr>,
     // The least recently used graph comes first.
     graphs: Vec<(Shape, Ctx)>,
+    // Steps replayed from a graph that an earlier call captured.
+    #[cfg(test)]
+    pub cached_steps: usize,
     branch: Ctx,
     fence: Ctx,
     capture: Ctx,
@@ -441,6 +443,8 @@ impl Engine {
         let tensor = major >= 8 && (capacity >= 16 || fp16);
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
+            #[cfg(test)]
+            cached_steps: 0,
             branch: ptr::null_mut(),
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
@@ -813,12 +817,10 @@ impl Engine {
                 Ok(())
             };
             let mut dispatch = dispatch;
-            let mut graph = None;
-            if let Some(i) = self.graphs.iter().position(|g| g.0 == shape) {
-                let used = self.graphs.remove(i);
-                self.graphs.push(used);
-                graph = Some(used.1);
-            } else if !self.capture.is_null() {
+            let cached = self.graphs.iter().position(|g| g.0 == shape);
+            // Taken out of the cache; it returns once it has run.
+            let mut graph = cached.map(|i| self.graphs.remove(i).1);
+            if graph.is_none() && !self.capture.is_null() {
                 // Capture a shape on first sight: most come back, and a capture
                 // costs less than two steps without a graph. Replay on the default
                 // stream so synchronous metadata and result copies remain ordered.
@@ -842,22 +844,29 @@ impl Engine {
                     }
                     code => {
                         check(code, "instantiate")?;
-                        if self.graphs.len() == GRAPHS {
-                            (self.driver.exec_destroy)(self.graphs.remove(0).1);
-                        }
-                        self.graphs.push((shape, exec));
                         graph = Some(exec);
                     }
                 }
             }
             // The default stream orders replays without a host round trip.
-            for _ in 0..steps {
-                match graph {
-                    Some(exec) => {
-                        check((self.driver.replay)(exec, ptr::null_mut()), "graph replay")?
+            let ran = (0..steps).try_for_each(|_| match graph {
+                Some(exec) => check((self.driver.replay)(exec, ptr::null_mut()), "graph replay"),
+                None => dispatch(ptr::null_mut()),
+            });
+            if let Some(exec) = graph {
+                if ran.is_err() {
+                    (self.driver.exec_destroy)(exec);
+                } else {
+                    if self.graphs.len() == GRAPHS {
+                        (self.driver.exec_destroy)(self.graphs.remove(0).1);
                     }
-                    None => dispatch(ptr::null_mut())?,
+                    self.graphs.push((shape, exec));
                 }
+            }
+            ran?;
+            #[cfg(test)]
+            if cached.is_some() {
+                self.cached_steps += steps;
             }
             let mut out = vec![0i32; rows.len() * steps];
             if sample {

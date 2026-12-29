@@ -418,8 +418,9 @@ fn cuda_attention_lengths() -> Result<(), Box<dyn Error>> {
 
 /// Split-K makes the attention grid depend on the longest row, so a captured graph
 /// belongs to (rows, splits). At one batch width a long row leaves and a longer or
-/// shorter one enters, and a decode chunk crosses a bucket while it runs. Every
-/// token must equal the sequence predicted alone.
+/// shorter one enters, and a decode chunk replays a cached graph while a row
+/// crosses a tile. Every token must equal the sequence predicted alone, with
+/// both KV cache formats.
 #[test]
 #[ignore = "requires local GGUF and CUDA"]
 fn cuda_attention_split_buckets() -> Result<(), Box<dyn Error>> {
@@ -431,58 +432,76 @@ fn cuda_attention_split_buckets() -> Result<(), Box<dyn Error>> {
     const CHUNK: usize = 8;
     let model = gguf::load(&fs::read(model_path()?)?)?;
     let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    let args = cli::Args::try_parse_from([
-        "falconrs",
-        "--runtime",
-        "cuda",
-        "--turbo",
-        "--context-length",
-        "2048",
-    ])?;
     let ids: Vec<_> = (0..SLOTS)
         .map(|i| generated_ids(&tok, 200 + i as u64, LENGTHS[i] + 6 * STEPS))
         .collect();
-    // Slots 0.. are predicted in pairs, SLOTS.. hold copies predicted alone.
-    let mut engine = cuda::Engine::from_args(&model.weights, 2 * SLOTS, 0, &args)?;
-    let mut next = [0; SLOTS];
-    for i in 0..SLOTS {
-        next[i] = LENGTHS[i] - 1;
-        for pos in 0..next[i] {
-            engine.batch(&[(i, pos, ids[i][pos])], false)?;
-            engine.batch(&[(SLOTS + i, pos, ids[i][pos])], false)?;
-        }
-    }
-    // The long row changes: none, 600, none, 1500, 600, none.
-    for pair in [[0, 1], [0, 3], [0, 1], [0, 4], [0, 3], [0, 1]] {
-        let start = next;
-        let batched: Vec<_> = (0..STEPS)
-            .map(|step| {
-                let rows = pair.map(|i| (i, start[i] + step, ids[i][start[i] + step]));
-                engine.batch(&rows, true)
-            })
-            .collect::<Result<_, _>>()?;
-        for (j, &i) in pair.iter().enumerate() {
-            for (step, tokens) in batched.iter().enumerate() {
-                let pos = start[i] + step;
-                let alone = engine.batch(&[(SLOTS + i, pos, ids[i][pos])], true)?[0];
-                assert_eq!(tokens[j], alone, "pair {pair:?}, slot {i}, position {pos}");
+    for format in ["fp16", "int8"] {
+        let args = cli::Args::try_parse_from([
+            "falconrs",
+            "--runtime",
+            "cuda",
+            "--turbo",
+            "--context-length",
+            "2048",
+            "--kv-cache-format",
+            format,
+        ])?;
+        // Slots 0.. are predicted in pairs, SLOTS.. hold copies predicted alone,
+        // and two spare slots.
+        let mut engine = cuda::Engine::from_args(&model.weights, 2 * SLOTS + 2, 0, &args)?;
+        let mut next = [0; SLOTS];
+        for i in 0..SLOTS {
+            next[i] = LENGTHS[i] - 1;
+            for pos in 0..next[i] {
+                engine.batch(&[(i, pos, ids[i][pos])], false)?;
+                engine.batch(&[(SLOTS + i, pos, ids[i][pos])], false)?;
             }
-            next[i] += STEPS;
         }
-    }
-    // Generated tokens are fed back on the GPU while the row crosses 512 positions.
-    let pair = [1, 2];
-    let rows = pair.map(|i| (i, next[i], ids[i][next[i]]));
-    let chunk = engine.decode_chunk(&rows, CHUNK)?;
-    for (j, &i) in pair.iter().enumerate() {
-        let mut id = ids[i][next[i]];
-        for step in 0..CHUNK {
-            id = engine.batch(&[(SLOTS + i, next[i] + step, id)], true)?[0] as usize;
-            assert_eq!(
-                chunk[step * 2 + j] as usize,
-                id,
-                "chunk, slot {i}, step {step}"
-            );
+        // The long row changes: none, 600, none, 1500, 600, none.
+        for pair in [[0, 1], [0, 3], [0, 1], [0, 4], [0, 3], [0, 1]] {
+            let start = next;
+            let batched: Vec<_> = (0..STEPS)
+                .map(|step| {
+                    let rows = pair.map(|i| (i, start[i] + step, ids[i][start[i] + step]));
+                    engine.batch(&rows, true)
+                })
+                .collect::<Result<_, _>>()?;
+            for (j, &i) in pair.iter().enumerate() {
+                for (step, tokens) in batched.iter().enumerate() {
+                    let pos = start[i] + step;
+                    let alone = engine.batch(&[(SLOTS + i, pos, ids[i][pos])], true)?[0];
+                    assert_eq!(
+                        tokens[j], alone,
+                        "{format} {pair:?}, slot {i}, position {pos}"
+                    );
+                }
+                next[i] += STEPS;
+            }
+        }
+        // Generated tokens are fed back on the GPU while the row crosses 512 positions.
+        let pair = [1, 2];
+        let rows = pair.map(|i| (i, next[i], ids[i][next[i]]));
+        // Capture the chunk's shape, two rows and eight splits, on the spare slots,
+        // so that the chunk replays a cached graph.
+        let last = next[2] + CHUNK - 1;
+        engine.batch(&[(2 * SLOTS, last, 0), (2 * SLOTS + 1, 0, 0)], true)?;
+        let before = engine.cached_steps;
+        let chunk = engine.decode_chunk(&rows, CHUNK)?;
+        assert_eq!(
+            engine.cached_steps - before,
+            CHUNK,
+            "{format}: not replayed"
+        );
+        for (j, &i) in pair.iter().enumerate() {
+            let mut id = ids[i][next[i]];
+            for step in 0..CHUNK {
+                id = engine.batch(&[(SLOTS + i, next[i] + step, id)], true)?[0] as usize;
+                assert_eq!(
+                    chunk[step * 2 + j] as usize,
+                    id,
+                    "{format} chunk, slot {i}, step {step}"
+                );
+            }
         }
     }
     Ok(())
