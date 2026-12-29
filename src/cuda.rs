@@ -160,6 +160,16 @@ pub fn devices() -> Vec<String> {
     }
 }
 
+// Desktop and datacenter targets known to clang, as compute capability * 10.
+const GPU_ARCHS: [i32; 7] = [75, 80, 86, 89, 90, 100, 120];
+
+// Newer or unlisted devices use the closest older target.
+fn gpu_arch(major: i32, minor: i32) -> i32 {
+    let device = major * 10 + minor;
+    let newest = GPU_ARCHS.into_iter().rfind(|&arch| arch <= device);
+    newest.unwrap_or(GPU_ARCHS[0])
+}
+
 struct Op {
     branch: bool,
     join: bool,
@@ -314,6 +324,7 @@ impl Engine {
     ) -> Result<Self> {
         let driver = Driver::load()?;
         let mut major = 0;
+        let mut minor = 0;
         let mut dev = 0;
         let mut context = ptr::null_mut();
         unsafe {
@@ -323,6 +334,10 @@ impl Engine {
             )?;
             check(
                 (driver.attribute)(&mut major, 75, dev),
+                "compute capability",
+            )?;
+            check(
+                (driver.attribute)(&mut minor, 76, dev),
                 "compute capability",
             )?;
             check(
@@ -380,50 +395,53 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let i8_state = args.turbo || args.cuda_i8;
         let half_state = args.turbo || args.cuda_fast;
-        let compile = std::process::Command::new("clang++")
-            .args([
-                "-O2",
-                "-ffp-contract=off",
-                "-x",
-                "cuda",
-                "--cuda-device-only",
-                "-nocudainc",
-                "-nocudalib",
-                if tensor {
-                    "--cuda-gpu-arch=sm_80"
-                } else {
-                    "--cuda-gpu-arch=sm_75"
-                },
-                "-S",
-            ])
-            .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
-            .arg(format!("-DTENSOR={}", u8::from(tensor)))
-            .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
-            .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
-            .arg(format!("-DHALF_STATE={}", u8::from(half_state)))
-            .arg(format!("-DCONTEXT={}", engine.context_len))
-            .arg(format!("-DKV_INT8={}", u8::from(int8)))
-            .arg(&source)
-            .arg("-o")
-            .arg(&output)
-            .output();
-        let _ = std::fs::remove_file(source);
-        let compile = compile.map_err(|e| format!("Cannot run clang++ for CUDA: {e}"))?;
-        if !compile.status.success() {
-            return Err(format!(
-                "CUDA compilation failed: {}",
-                String::from_utf8_lossy(&compile.stderr)
-            ));
+        let build = |arch: i32, module: &mut Module| -> Result<()> {
+            let compile = std::process::Command::new("clang++")
+                .args([
+                    "-O3",
+                    "-ffp-contract=off",
+                    "-x",
+                    "cuda",
+                    "--cuda-device-only",
+                    "-nocudainc",
+                    "-nocudalib",
+                    "-S",
+                ])
+                .arg(format!("--cuda-gpu-arch=sm_{arch}"))
+                .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
+                .arg(format!("-DTENSOR={}", u8::from(tensor)))
+                .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
+                .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
+                .arg(format!("-DHALF_STATE={}", u8::from(half_state)))
+                .arg(format!("-DCONTEXT={}", engine.context_len))
+                .arg(format!("-DKV_INT8={}", u8::from(int8)))
+                .arg(&source)
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .map_err(|e| format!("Cannot run clang++ for CUDA: {e}"))?;
+            let log = String::from_utf8_lossy(&compile.stderr);
+            if !compile.status.success() {
+                return Err(format!("CUDA compilation failed: {log}"));
+            }
+            let ptx = std::fs::read(&output).map_err(|e| e.to_string())?;
+            let ptx = CString::new(ptx).map_err(|e| e.to_string())?;
+            let code = unsafe { (engine.driver.module_load)(module, ptx.as_ptr().cast()) };
+            check(code, "module load").map_err(|e| format!("{e}\n{log}"))
+        };
+        // The baseline target serves older compilers and drivers.
+        let arch = gpu_arch(major, minor);
+        let baseline = if tensor { 80 } else { 75 };
+        let mut module = ptr::null_mut();
+        let mut built = build(arch, &mut module);
+        if arch != baseline
+            && let Err(error) = &built
+        {
+            eprintln!("CUDA: sm_{arch} failed, retrying with sm_{baseline}: {error}");
+            built = build(baseline, &mut module);
         }
-        let ptx = std::fs::read(&output).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(output);
-        let ptx = CString::new(ptx).map_err(|e| e.to_string())?;
-        unsafe {
-            check(
-                (engine.driver.module_load)(&mut engine.module, ptx.as_ptr().cast()),
-                "module load",
-            )?;
-        }
+        built?;
+        engine.module = module;
         eprintln!(
             "CUDA: {}",
             devices()
