@@ -107,7 +107,6 @@ DEVICE void vstore_half(float x, size_t i, half *p) {
 // Falcon H1 Tiny dimensions. Engine::setup allocates the corresponding buffers.
 constexpr int ModelWidth = 512, VocabSize = 32768, FfnWidth = 768;
 constexpr int HeadWidth = 64, QueriesPerKv = 4, KvWidth = 2 * HeadWidth;
-constexpr int SharedPositions = 256;
 
 // SSM input projection: [gate | convolution input | per-head deltas].
 // Convolution output: [x | B | C]. Each channel has StateSize recurrent values.
@@ -400,14 +399,6 @@ DEVICE void cache_heads(half *keys, half *values, const float *k, const float *v
     pack_head(keys, rotated);
     pack_head(values, value);
 }
-DEVICE float read_kv(const half *src, int t, int channel) {
-    src += t * KV_STRIDE + channel / HeadWidth * HEAD_WORDS;
-    return ((const char *)src)[channel % HeadWidth] * vload_half(32, src);
-}
-#else
-DEVICE float read_kv(const half *src, int t, int channel) {
-    return vload_half(t * KvWidth + channel, src);
-}
 #endif
 
 KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta,
@@ -441,77 +432,228 @@ KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta
 #endif
 }
 
-// Each head shares its softmax across the 64 value channels.
-KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
-                      const half *__restrict__ keys, const half *__restrict__ values,
-                      float *__restrict__ scratch, char *__restrict__ out,
-                      float *__restrict__ scales) {
-    // One warp owns a head through scoring, softmax and Q8 packing.
-    __attribute__((shared)) static float local_scores[4][SharedPositions];
-    __attribute__((shared)) static float denominator[4];
-    meta += ROW * MetaWidth;
-    q += ROW * ModelWidth;
-    keys += KV_OFFSET;
-    int warp = reg_tid_x() / 32;
-    int h = reg_cta_x() * 4 + warp, n = meta[Position] + 1;
+// Attention works on fixed tiles of positions. Each tile is reduced on its own to
+// a partial softmax and the partials are folded in position order, so a result
+// does not depend on the batch or on which blocks compute the tiles.
+constexpr int Tile = 128;
+static_assert(Tile == QueriesPerKv * WarpSize, "one thread per position, one warp per query head");
+
+// A CTA serves the query heads that share one cached head. It loads that head for
+// one position per thread, as vectors issued together so that they overlap.
+#if KV_INT8
+typedef half Chunk;
+constexpr int Chunks = HEAD_WORDS; // 64 signed bytes, then their half scale
+#else
+typedef unsigned Chunk __attribute__((ext_vector_type(4)));
+constexpr int Chunks = HeadWidth / 8;
+#endif
+typedef float Float4 __attribute__((ext_vector_type(4)));
+
+struct TileMemory {
+    Float4 q[HeadWidth]; // the four query heads, interleaved
+    float scores[QueriesPerKv][Tile];
+    // Values as cached: two channels in each 32-bit word, or in each half.
+    __attribute__((aligned(16))) unsigned values[Tile][HeadWidth / 2];
+#if KV_INT8
+    float scales[Tile];
+#endif
+};
+
+// The softmax of one query head over a range of positions. Each lane of the
+// head's warp holds two value channels.
+struct Partial {
+    float peak, total, sum[2];
+};
+
+DEVICE Partial no_positions() {
+    return {-__builtin_inff(), 0.f, {0.f, 0.f}};
+}
+
+DEVICE void load_head(Chunk (&x)[Chunks], const half *src) {
+#pragma unroll
+    for (int j = 0; j < Chunks; ++j)
+        x[j] = ((const Chunk *)src)[j];
+}
+
+DEVICE float from_half(unsigned short bits) {
+    float x;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(x) : "h"(bits));
+    return x;
+}
+
+#if KV_INT8
+DEVICE void byte_pair(half bits, float scale, float &even, float &odd) {
+    even = (signed char)(bits & 255) * scale;
+    odd = (signed char)(bits >> 8) * scale;
+}
+#endif
+
+// Channels 2j and 2j + 1 of a loaded head.
+DEVICE void head_pair(const Chunk (&x)[Chunks], int j, float &even, float &odd) {
+#if KV_INT8
+    byte_pair(x[j], from_half(x[HeadWidth / 2]), even, odd);
+#else
+    unsigned bits = x[j / 4][j % 4];
+    even = from_half(bits);
+    odd = from_half(bits >> 16);
+#endif
+}
+
+DEVICE void stage_values(TileMemory &m, int t, const Chunk (&x)[Chunks]) {
+#if KV_INT8
+#pragma unroll
+    for (int j = 0; j < HeadWidth / 2; ++j)
+        ((half *)m.values[t])[j] = x[j];
+    m.scales[t] = from_half(x[HeadWidth / 2]);
+#else
+#pragma unroll
+    for (int j = 0; j < Chunks; ++j)
+        ((Chunk *)m.values[t])[j] = x[j];
+#endif
+}
+
+DEVICE void staged_pair(const TileMemory &m, int t, int j, float &even, float &odd) {
+#if KV_INT8
+    byte_pair(((const half *)m.values[t])[j], m.scales[t], even, odd);
+#else
+    unsigned bits = m.values[t][j];
+    even = from_half(bits);
+    odd = from_half(bits >> 16);
+#endif
+}
+
+// Score one position against the four query heads.
+DEVICE void score_position(TileMemory &m, int t, const Chunk (&key)[Chunks]) {
+    float dot[QueriesPerKv] = {};
+#pragma unroll
+    for (int j = 0; j < HeadWidth / 2; ++j) {
+        float k[2];
+        head_pair(key, j, k[0], k[1]);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            Float4 q = m.q[2 * j + c];
+#pragma unroll
+            for (int h = 0; h < QueriesPerKv; ++h)
+                dot[h] += q[h] * k[c];
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < QueriesPerKv; ++h)
+        m.scores[h][t] = dot[h] / 8.f;
+}
+
+// Run by the warp of one query head over the staged scores and values.
+DEVICE Partial reduce_tile(TileMemory &m, int warp, int count) {
     int lane = reg_tid_x() % 32;
-    // Each group of query heads shares one key/value head.
-    int offset = h / QueriesPerKv * HeadWidth;
-    // Keep short sequences in shared memory. Long ones use per-head scratch.
-    float *scores = n <= SharedPositions ? local_scores[warp] : scratch + (ROW * 8 + h) * CONTEXT;
-    float peak = -__builtin_inff(), total = 0;
-    for (int t = lane; t < n; t += 32) {
-        float sum = 0;
-// The unrolled loads overlap; the additions keep their order.
-#pragma unroll 16
-        for (int i = 0; i < HeadWidth; ++i)
-            sum += q[h * HeadWidth + i] * read_kv(keys, t, offset + i);
-        scores[t] = sum / 8.f;
-        peak = fmax(peak, scores[t]);
+    float *scores = m.scores[warp];
+    Partial part = no_positions();
+    for (int t = lane; t < count; t += 32)
+        part.peak = fmax(part.peak, scores[t]);
+    for (int mask = 16; mask; mask /= 2) {
+        float other;
+        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;"
+            : "=f"(other)
+            : "f"(part.peak), "r"(mask));
+        part.peak = fmax(part.peak, other);
+    }
+    for (int t = lane; t < count; t += 32) {
+        scores[t] = exp(scores[t] - part.peak);
+        part.total += scores[t];
     }
     for (int mask = 16; mask; mask /= 2) {
         float other;
-        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(other) : "f"(peak), "r"(mask));
-        peak = fmax(peak, other);
-    }
-    for (int t = lane; t < n; t += 32)
-        scores[t] = exp(scores[t] - peak);
-    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
-    // Match the staged softmax's FP32 accumulation order.
-    if (!lane) {
-        for (int t = 0; t < n; t++)
-            total += scores[t];
-        denominator[warp] = total;
+        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;"
+            : "=f"(other)
+            : "f"(part.total), "r"(mask));
+        part.total += other;
     }
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
-    for (int t = lane; t < n; t += 32)
-        scores[t] /= denominator[warp];
-    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
-    values += KV_OFFSET;
-    float lo = 0, hi = 0;
-    // Load a block of positions ahead so the loads overlap; add in the same order.
-    constexpr int Positions = 8;
+    // Load a block of positions ahead so the loads overlap; add in position order.
+    constexpr int Block = 8;
     int t = 0;
-    for (; t + Positions <= n; t += Positions) {
-        float p[Positions], a[Positions], b[Positions];
+    for (; t + Block <= count; t += Block) {
+        float p[Block], even[Block], odd[Block];
 #pragma unroll
-        for (int j = 0; j < Positions; ++j) {
-            p[j] = scores[t + j];
-            a[j] = read_kv(values, t + j, offset + lane);
-            b[j] = read_kv(values, t + j, offset + lane + 32);
+        for (int i = 0; i < Block; ++i) {
+            p[i] = scores[t + i];
+            staged_pair(m, t + i, lane, even[i], odd[i]);
         }
 #pragma unroll
-        for (int j = 0; j < Positions; ++j) {
-            lo += p[j] * a[j];
-            hi += p[j] * b[j];
+        for (int i = 0; i < Block; ++i) {
+            part.sum[0] += p[i] * even[i];
+            part.sum[1] += p[i] * odd[i];
         }
     }
-    for (; t < n; t++) {
-        lo += scores[t] * read_kv(values, t, offset + lane);
-        hi += scores[t] * read_kv(values, t, offset + lane + 32);
+    for (; t < count; ++t) {
+        float even, odd;
+        staged_pair(m, t, lane, even, odd);
+        part.sum[0] += scores[t] * even;
+        part.sum[1] += scores[t] * odd;
     }
+    return part;
+}
+
+// The only way partials are combined: always in position order.
+DEVICE void fold(Partial &all, const Partial &next) {
+    float peak = fmax(all.peak, next.peak);
+    float kept = exp(all.peak - peak), added = exp(next.peak - peak);
+    all.total = all.total * kept + next.total * added;
+#pragma unroll
+    for (int c = 0; c < 2; ++c)
+        all.sum[c] = all.sum[c] * kept + next.sum[c] * added;
+    all.peak = peak;
+}
+
+// Normalize, then regroup the channels for store_activation, which packs one
+// warp of consecutive outputs. stage is a shared array of the warp.
+DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float *scales) {
+    int lane = reg_tid_x() % 32;
+    stage[2 * lane] = all.sum[0] / all.total;
+    stage[2 * lane + 1] = all.sum[1] / all.total;
+    asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+    float lo = stage[lane], hi = stage[lane + 32];
     store_activation(lo, h * HeadWidth + lane, out, scales);
     store_activation(hi, h * HeadWidth + lane + 32, out, scales);
+}
+
+// One CTA per (row, cached head): every thread scores one position of a tile for
+// the four query heads, then warp h reduces head h. The next tile is loaded while
+// the current one is reduced.
+KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
+                      const half *__restrict__ keys, const half *__restrict__ values,
+                      char *__restrict__ out, float *__restrict__ scales) {
+    __attribute__((shared)) static TileMemory memory;
+    meta += ROW * MetaWidth;
+    int t = reg_tid_x(), warp = t / 32, group = reg_cta_x();
+    int n = meta[Position] + 1, head = group * QueriesPerKv;
+    keys += KV_OFFSET + group * HEAD_WORDS;
+    values += KV_OFFSET + group * HEAD_WORDS;
+    q += ROW * ModelWidth + head * HeadWidth;
+    for (int i = t; i < QueriesPerKv * HeadWidth; i += Tile)
+        memory.q[i % HeadWidth][i / HeadWidth] = q[i];
+    asm volatile("bar.sync 0;" ::: "memory");
+
+    Chunk key[Chunks], value[Chunks];
+    if (t < n) {
+        load_head(key, keys + t * KV_STRIDE);
+        load_head(value, values + t * KV_STRIDE);
+    }
+    Partial all = no_positions();
+    for (int first = 0; first < n; first += Tile) {
+        int count = n - first < Tile ? n - first : Tile, next = first + Tile + t;
+        if (t < count) {
+            score_position(memory, t, key);
+            stage_values(memory, t, value);
+        }
+        if (next < n) {
+            load_head(key, keys + next * KV_STRIDE);
+            load_head(value, values + next * KV_STRIDE);
+        }
+        asm volatile("bar.sync 0;" ::: "memory");
+        fold(all, reduce_tile(memory, warp, count));
+        asm volatile("bar.sync 0;" ::: "memory");
+    }
+    store_head(all, head + warp, memory.scores[warp], out, scales);
 }
 
 KERNEL void conv(const int *__restrict__ meta, const float *__restrict__ input,

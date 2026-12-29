@@ -504,7 +504,6 @@ impl Engine {
         let q = z!(512);
         let k = z!(128);
         let v = z!(128);
-        let scores = z!(context * 8);
         let att_out = z!(512);
         let input = z!(1688);
         let conv = z!(896);
@@ -558,7 +557,7 @@ impl Engine {
             // Fork after all projections have consumed the normalized input.
             let branch_start = self.ops.len();
             op!("rotary", 256, rope, meta, q, k, v, keys, values);
-            op!("attention", 256, meta, q, keys, values, scores, a, s);
+            op!("attention", 256, meta, q, keys, values, a, s);
             proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
