@@ -231,7 +231,9 @@ struct Op {
     branch: bool,
     join: bool,
     function: Function,
-    width: usize,
+    // Blocks and threads per block of the grid's x dimension.
+    grid: usize,
+    block: usize,
     tile: usize,
     args: Vec<u64>,
 }
@@ -392,22 +394,30 @@ impl Engine {
     }
     fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
         let mut args = args.to_vec();
-        let (name, width, tile) = if let Some(epilogue) = name.strip_prefix("gemm") {
+        // A block of most kernels has up to 128 threads and the grid covers width.
+        let layout = |width: usize| {
+            let block = (1 << width.trailing_zeros()).min(128);
+            (width / block, block)
+        };
+        let (name, (grid, block), tile) = if let Some(epilogue) = name.strip_prefix("gemm") {
             // Projection kernels fix the number of 32-column blocks by name.
             let blocks = args.remove(4);
             if self.tensor {
                 // A warp computes eight outputs of each of its 16 rows.
                 let width = (width * 4).next_multiple_of(128);
-                (format!("tensor{epilogue}{blocks}"), width, 16)
+                (format!("tensor{epilogue}{blocks}"), layout(width), 16)
             } else {
+                // One thread per 32-column block and output column of the block;
+                // with swiglu, for each of its two projections.
+                let (cols, projections) = if epilogue.is_empty() { (8, 1) } else { (32, 2) };
                 (
                     format!("gemm{epilogue}{blocks}"),
-                    width.next_multiple_of(128),
+                    (width / cols, cols * blocks as usize * projections),
                     tile,
                 )
             }
         } else {
-            (name.to_string(), width, tile)
+            (name.to_string(), layout(width), tile)
         };
         let function = self.function(&name)?;
         self.ops.push(Op {
@@ -415,7 +425,8 @@ impl Engine {
             branch: false,
             join: false,
             function,
-            width,
+            grid,
+            block,
             tile,
             args,
         });
@@ -888,8 +899,7 @@ impl Engine {
                             "kernel launch",
                         )
                     };
-                    let block = (op.width & op.width.wrapping_neg()).min(128);
-                    let grid = op.width / block;
+                    let (grid, block) = (op.grid, op.block);
                     match &mut op.split {
                         Some(split) if splits > 1 => {
                             launch(split.tiles, grid * splits, &mut split.tiles_args, block)?;

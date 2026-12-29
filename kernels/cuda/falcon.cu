@@ -243,92 +243,111 @@ KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
     }
 }
 
-// Projections are specialized by their number of 32-column blocks, a constant
-// that lets the loops unroll fully. Engine::op picks the entry point by name.
-#define PROJECTION_KERNEL(kind, blocks)                                                            \
-    KERNEL void kind##blocks(const int *__restrict__ q, const float *__restrict__ d,               \
-                             const int *__restrict__ a, const float *__restrict__ s,               \
-                             float *__restrict__ y, const int *__restrict__ meta, int stride) {    \
-        kind##_blocks<blocks>(q, d, a, s, y, meta, stride);                                        \
-    }
-
-// Each warp reads contiguous packed Q8 words across output channels.
-// Reuse each weight word across Rows streams starting at base.
-template <int Blocks, int Rows>
-INLINE DEVICE void gemm_sums(const int *q, const float *d, const int *a, const float *s,
-                             int stride, int base, int col, float (&acc)[Rows]) {
+// The gemm kernels serve few rows. There a kernel lasts about as long as one
+// thread needs for its weight loads, so an output column is split over one
+// thread per 32-column block of K, which spreads the loads over many SMs.
+// A CTA computes Cols neighbouring columns (at least 8, a whole 32-byte sector
+// of each weight row) for up to four rows, reusing each weight word across them.
+// Thread t handles block t / Cols and leaves the block's FP32 terms in shared
+// memory, where they are added in block order.
+template <int Cols, int Rows>
+INLINE DEVICE void split_terms(const int *q, const float *d, const int *a, const float *s,
+                               int stride, int base, int col, int b, float (*terms)[4 * Cols]) {
+    int c = reg_tid_x() % Cols;
+    int sum[Rows] = {};
 #pragma unroll
-    for (int b = 0; b < Blocks; ++b) {
-        int sum[Rows] = {};
+    for (int j = 0; j < 8; ++j) {
+        int w = q[(8 * b + j) * stride + col];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int w = q[(8 * b + j) * stride + col];
-#pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                int v = a[(base + r) * Q8WordsPerRow + b * 8 + j];
-                asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(sum[r]) : "r"(w), "r"(v));
-            }
+        for (int r = 0; r < Rows; ++r) {
+            int v = a[(base + r) * Q8WordsPerRow + b * 8 + j];
+            asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(sum[r]) : "r"(w), "r"(v));
         }
-#pragma unroll
-        for (int r = 0; r < Rows; ++r)
-            acc[r] += sum[r] * d[b * stride + col] * s[(base + r) * ScalesPerRow + b];
     }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        terms[b][r * Cols + c] = sum[r] * d[b * stride + col] * s[(base + r) * ScalesPerRow + b];
 }
+
+template <int Blocks, int Cols>
+DEVICE float add_terms(const float (*terms)[4 * Cols], int i) {
+    float acc = 0;
+#pragma unroll
+    for (int b = 0; b < Blocks; ++b)
+        acc += terms[b][i];
+    return acc;
+}
+
+constexpr int SplitCols = 8;
 
 template <int Blocks, int Rows>
 DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s, float *y,
-                      int stride, int base, int count) {
-    int col = get_global_id(0);
-    float acc[Rows] = {};
-    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, col, acc);
-#pragma unroll
-    for (int r = 0; r < Rows; ++r)
-        if (r < count)
-            y[(base + r) * stride + col] = acc[r];
+                      int stride, int base, int count, float (*terms)[4 * SplitCols]) {
+    int t = reg_tid_x(), col = reg_cta_x() * SplitCols + t % SplitCols;
+    split_terms<SplitCols, Rows>(q, d, a, s, stride, base, col, t / SplitCols, terms);
+    asm volatile("bar.sync 0;" ::: "memory");
+    int r = t / SplitCols;
+    if (r < Rows && r < count)
+        y[(base + r) * stride + col] = add_terms<Blocks, SplitCols>(terms, t);
 }
 
 // Four streams per CTA, padding only the last tile. A tile with one stream,
 // as in single-prompt generation, skips the other three.
 template <int Blocks>
 DEVICE void gemm_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
-                        const int *meta, int stride) {
-    if (get_global_id(0) >= stride)
-        return;
+                        const int *meta, int stride, float (*terms)[4 * SplitCols]) {
     int base = ROW * 4, count = meta[BatchSize] - base;
     if (count == 1)
-        gemm_rows<Blocks, 1>(q, d, a, s, y, stride, base, count);
+        gemm_rows<Blocks, 1>(q, d, a, s, y, stride, base, count, terms);
     else
-        gemm_rows<Blocks, 4>(q, d, a, s, y, stride, base, count);
+        gemm_rows<Blocks, 4>(q, d, a, s, y, stride, base, count, terms);
 }
-PROJECTION_KERNEL(gemm, 16)
-PROJECTION_KERNEL(gemm, 24)
+
+#define GEMM_KERNEL(blocks)                                                                        \
+    KERNEL void gemm##blocks(const int *__restrict__ q, const float *__restrict__ d,               \
+                             const int *__restrict__ a, const float *__restrict__ s,               \
+                             float *__restrict__ y, const int *__restrict__ meta, int stride) {    \
+        __attribute__((shared)) static float terms[blocks][4 * SplitCols];                         \
+        gemm_blocks<blocks>(q, d, a, s, y, meta, stride, terms);                                   \
+    }
+GEMM_KERNEL(16)
+GEMM_KERNEL(24)
 
 // The FFN up and gate projections, followed by swiglu. The weight rows are
-// [up | gate]. A block computes both for the same channels and packs their
-// product for the next projection, so neither needs an FP32 buffer. A warp
-// holds 32 consecutive channels of a row, one Q8 block.
-template <int Blocks, int Rows>
+// [up | gate]. A block computes both for the same 32 channels, one Q8 block, and
+// packs their product for the next projection, so neither needs an FP32 buffer.
+// Its threads are split between the two projections, and warp r packs row r.
+constexpr int SwigluBlocks = 16;
+
+template <int Rows>
 DEVICE void gemm_swiglu_rows(const int *q, const float *d, const int *a, const float *s,
-                             char *out, float *scales, int stride, int base, int count) {
-    int col = get_global_id(0);
-    float up[Rows] = {}, gate[Rows] = {};
-    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, col, up);
-    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, stride / 2 + col, gate);
-#pragma unroll
-    for (int r = 0; r < Rows; ++r)
-        if (r < count)
-            store_activation(up[r] * silu(gate[r]), col, out, scales, base + r);
+                             char *out, float *scales, int stride, int base, int count,
+                             float (*up)[4 * WarpSize], float (*gate)[4 * WarpSize]) {
+    int t = reg_tid_x(), col = reg_cta_x() * WarpSize + t % WarpSize, part = t / WarpSize;
+    if (part < SwigluBlocks)
+        split_terms<WarpSize, Rows>(q, d, a, s, stride, base, col, part, up);
+    else
+        split_terms<WarpSize, Rows>(q, d, a, s, stride, base, stride / 2 + col,
+                                    part - SwigluBlocks, gate);
+    asm volatile("bar.sync 0;" ::: "memory");
+    int r = part;
+    if (r < Rows && r < count)
+        store_activation(add_terms<SwigluBlocks, WarpSize>(up, t) *
+                             silu(add_terms<SwigluBlocks, WarpSize>(gate, t)),
+                         col, out, scales, base + r);
 }
 
-KERNEL void gemm_swiglu16(const int *__restrict__ q, const float *__restrict__ d,
-                          const int *__restrict__ a, const float *__restrict__ s,
-                          char *__restrict__ out, float *__restrict__ scales,
-                          const int *__restrict__ meta, int stride) {
+KERNEL __attribute__((launch_bounds(2 * SwigluBlocks * WarpSize))) void
+gemm_swiglu16(const int *__restrict__ q, const float *__restrict__ d, const int *__restrict__ a,
+              const float *__restrict__ s, char *__restrict__ out, float *__restrict__ scales,
+              const int *__restrict__ meta, int stride) {
+    __attribute__((shared)) static float up[SwigluBlocks][4 * WarpSize];
+    __attribute__((shared)) static float gate[SwigluBlocks][4 * WarpSize];
     int base = ROW * 4, count = meta[BatchSize] - base;
     if (count == 1)
-        gemm_swiglu_rows<16, 1>(q, d, a, s, out, scales, stride, base, count);
+        gemm_swiglu_rows<1>(q, d, a, s, out, scales, stride, base, count, up, gate);
     else
-        gemm_swiglu_rows<16, 4>(q, d, a, s, out, scales, stride, base, count);
+        gemm_swiglu_rows<4>(q, d, a, s, out, scales, stride, base, count, up, gate);
 }
 
 #if TENSOR
@@ -417,6 +436,15 @@ DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const floa
             y[r * stride + col + 2 * columnPair + i % 2] = acc[i];
     }
 }
+
+// Projections are specialized by their number of 32-column blocks, a constant
+// that lets the loops unroll fully. Engine::op picks the entry point by name.
+#define PROJECTION_KERNEL(kind, blocks)                                                            \
+    KERNEL void kind##blocks(const int *__restrict__ q, const float *__restrict__ d,               \
+                             const int *__restrict__ a, const float *__restrict__ s,               \
+                             float *__restrict__ y, const int *__restrict__ meta, int stride) {    \
+        kind##_blocks<blocks>(q, d, a, s, y, meta, stride);                                        \
+    }
 
 PROJECTION_KERNEL(tensor, 16)
 PROJECTION_KERNEL(tensor, 24)
