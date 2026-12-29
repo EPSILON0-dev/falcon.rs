@@ -580,16 +580,23 @@ KERNEL void swiglu(const float *__restrict__ up, const float *__restrict__ gate,
     store_activation(up[k] * silu(gate[k]), i, out, scales);
 }
 // Four warps per stream. Equal logits select the last index.
+// Rows are 16-byte aligned, so each thread loads four neighbouring logits at once.
+// NaN never wins; a row holding only NaN selects index 0.
+typedef float LogitBlock __attribute__((ext_vector_type(4)));
 KERNEL void greedy(const float *logits, int *result, int *meta) {
+    constexpr int Lanes = sizeof(LogitBlock) / sizeof(float), Stride = 128 * Lanes;
     logits += ROW * VocabSize;
-    int lane = reg_tid_x(), best = lane;
-    float high = logits[lane];
-    for (int i = lane + 128; i < VocabSize; i += 128) {
-        float v = logits[i];
-        if (v >= high) {
-            high = v;
-            best = i;
-        }
+    int lane = reg_tid_x(), best = 0;
+    float high = -__builtin_inff();
+#pragma unroll 16
+    for (int i = lane * Lanes; i < VocabSize; i += Stride) {
+        LogitBlock v = *(const LogitBlock *)(logits + i);
+#pragma unroll
+        for (int c = 0; c < Lanes; ++c)
+            if (v[c] >= high) {
+                high = v[c];
+                best = i + c;
+            }
     }
     for (int delta = 16; delta; delta /= 2) {
         float v;
@@ -601,14 +608,17 @@ KERNEL void greedy(const float *logits, int *result, int *meta) {
             best = idx;
         }
     }
+    __attribute__((shared)) static float peaks[4];
     __attribute__((shared)) static int winners[4];
-    if (!(lane % 32))
+    if (!(lane % 32)) {
+        peaks[lane / 32] = high;
         winners[lane / 32] = best;
+    }
     asm volatile("bar.sync 0;" ::: "memory");
     if (!lane) {
         for (int w = 1; w < 4; ++w) {
             int idx = winners[w];
-            float v = logits[idx];
+            float v = peaks[w];
             if (v > high || (v == high && idx > best)) {
                 high = v;
                 best = idx;
