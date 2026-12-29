@@ -700,9 +700,15 @@ impl Engine {
                     .map(|name| weight(&format!("{name}.weight"))),
             );
             proj!(&fused, PROJECTION_WIDTH, 512, projected, a, s);
-            let kv_words = context * if int8 { 66 } else { 128 };
-            let keys = self.alloc(kv_words * c * 2, None)?;
-            let values = self.alloc(kv_words * c * 2, None)?;
+            // Both heads of a position. INT8 heads are 64 bytes and a half
+            // scale, kept in blocks of 16 positions (KvBlock in falcon.cu).
+            let kv_bytes = if int8 {
+                (c * context).next_multiple_of(16) * 132
+            } else {
+                c * context * 256
+            };
+            let keys = self.alloc(kv_bytes, None)?;
+            let values = self.alloc(kv_bytes, None)?;
             // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
             op!("rotary", 256, rope, meta, q, k, v, keys, values);
