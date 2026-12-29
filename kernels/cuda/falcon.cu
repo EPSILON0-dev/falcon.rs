@@ -184,24 +184,35 @@ DEVICE void store_activation(float v, int i, char *out, float *scales) {
 }
 
 // One CTA per sequence. Apply pending residuals before normalization.
+// Each thread reads x once, keeps its values and weights in registers and stages
+// x in shared memory, where one warp sums the squares in a fixed FP32 order.
 KERNEL void norm_pack(float *x, const float *w, const float *left, const float *right, int mode,
                       char *out, float *scales) {
+    constexpr int Threads = 128, PerThread = ModelWidth / Threads;
+    __attribute__((shared)) static float staged[ModelWidth];
+    __attribute__((shared)) static float inv;
     x += ROW * ModelWidth;
     int lane = reg_tid_x();
-    if (mode) {
-        for (int i = lane; i < ModelWidth; i += 128) {
+    float value[PerThread], weight[PerThread];
+#pragma unroll
+    for (int n = 0; n < PerThread; ++n) {
+        int i = lane + n * Threads;
+        float v = x[i];
+        weight[n] = w[i];
+        if (mode) {
             int k = ROW * ModelWidth + i;
-            x[i] += mode == 2 ? left[k] + right[k] : left[k];
+            v += mode == 2 ? left[k] + right[k] : left[k];
+            x[i] = v;
         }
+        value[n] = staged[i] = v;
     }
     asm volatile("bar.sync 0;" ::: "memory");
-    __attribute__((shared)) static float inv;
     if (lane < 32) {
         float sum = 0;
 #if HALF_STATE
         // Fast mode uses a warp reduction, changing the FP32 addition order.
         for (int j = reg_tid_x(); j < ModelWidth; j += 32)
-            sum += x[j] * x[j];
+            sum += staged[j] * staged[j];
         for (int mask = 16; mask; mask /= 2) {
             float other;
             asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;"
@@ -211,14 +222,17 @@ KERNEL void norm_pack(float *x, const float *w, const float *left, const float *
         }
 #else
         for (int j = 0; j < ModelWidth; ++j)
-            sum += x[j] * x[j];
+            sum += staged[j] * staged[j];
 #endif
         if (!lane)
             inv = 1.f / sqrt(sum / float(ModelWidth) + 1e-5f);
     }
     asm volatile("bar.sync 0;" ::: "memory");
-    for (int i = lane; i < ModelWidth; i += 128)
-        store_activation(x[i] * inv * w[i], i, out, scales);
+#pragma unroll
+    for (int n = 0; n < PerThread; ++n) {
+        int i = lane + n * Threads;
+        store_activation(value[n] * inv * weight[n], i, out, scales);
+    }
 }
 
 // Projections are specialized by their number of 32-column blocks, a constant
