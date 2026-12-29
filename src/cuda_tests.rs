@@ -63,7 +63,7 @@ fn cuda_full_batch_and_slot_reuse() -> Result<(), Box<dyn Error>> {
         for n in 4..=7 {
             assert_eq!(engine.batch(&inputs[..n], true)?, expected[..n]);
         }
-        // Cross the shared-memory attention cutoff with reordered slots.
+        // Two reordered slots agree, also once the cache spans a third attention tile.
         for pos in 0..260 {
             let token = 500 + pos;
             let ids = engine.batch(&[(255, pos, token), (2, pos, token)], pos >= 255)?;
@@ -761,20 +761,31 @@ fn generate(
     names: &[String],
     engines: &mut [cuda::Engine],
     count: usize,
+    context: usize,
 ) {
     for stream in env::var("LOGITS_GENERATE_STREAMS")
         .unwrap_or_else(|_| "0".into())
         .split(',')
         .map(|v| v.parse::<usize>().unwrap())
     {
+        let length = env_usize("LOGITS_PROMPT", 4000);
+        assert!(
+            stream < ids.len() && length <= ids[stream].len(),
+            "LOGITS_GENERATE_STREAMS or LOGITS_PROMPT is out of range"
+        );
         let mut prompt = vec![227];
         tok.encode("user\n", &mut prompt);
-        prompt.extend(&ids[stream][..env_usize("LOGITS_PROMPT", 4000)]);
+        prompt.extend(&ids[stream][..length]);
         tok.encode("\n\nSummarize the text above.", &mut prompt);
         prompt.push(228);
         tok.encode("\n", &mut prompt);
         prompt.push(227);
         tok.encode("assistant\n", &mut prompt);
+        assert!(
+            prompt.len() + count - 1 <= context,
+            "{} prompt tokens and LOGITS_GENERATE={count} exceed the context of {context}",
+            prompt.len()
+        );
         let outputs: Vec<Vec<usize>> = engines
             .iter_mut()
             .map(|engine| {
@@ -838,6 +849,14 @@ fn logit_quality() {
     let context = env_usize("LOGITS_CONTEXT", positions.max(POSITIONS)).to_string();
     let stride = env_usize("LOGITS_STRIDE", 1);
     let split = env_usize("LOGITS_SPLIT", 0);
+    let count = env_usize("LOGITS_GENERATE", 0);
+    // The standard error between streams divides by their number less one.
+    assert!(streams >= 2, "LOGITS_STREAMS must be at least 2");
+    let longest = context.parse::<usize>().unwrap();
+    assert!(
+        count < longest,
+        "LOGITS_GENERATE must be below the context of {longest}"
+    );
     let ids = logit_streams(&tok, streams, positions + 1);
     let mut names = Vec::new();
     let mut engines = Vec::new();
@@ -858,9 +877,16 @@ fn logit_quality() {
         names.push(name.to_string());
         engines.push(cuda::Engine::from_args(&model.weights, streams, 0, &args).unwrap());
     }
-    let count = env_usize("LOGITS_GENERATE", 0);
     if count > 0 {
-        generate(&tok, &model.tokens, &ids, &names, &mut engines, count);
+        generate(
+            &tok,
+            &model.tokens,
+            &ids,
+            &names,
+            &mut engines,
+            count,
+            longest,
+        );
         return;
     }
     let files = env::var("LOGITS_CPU").unwrap_or_default();
