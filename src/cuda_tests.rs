@@ -517,3 +517,240 @@ fn cuda_attention_split_buckets() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+// The text of LOGITS_TEXT (paths separated by ':'), cut into `streams` pieces of
+// `len` tokens spread evenly over it.
+fn logit_streams(tok: &tokenizer::Tokenizer, streams: usize, len: usize) -> Vec<Vec<usize>> {
+    let mut ids = Vec::new();
+    for path in env::var("LOGITS_TEXT").unwrap().split(':') {
+        tok.encode(&fs::read_to_string(path).unwrap(), &mut ids);
+    }
+    let step = ids.len() / streams;
+    assert!(step >= len, "text has only {} tokens", ids.len());
+    (0..streams)
+        .map(|i| ids[i * step..i * step + len].to_vec())
+        .collect()
+}
+
+const CPU_STREAMS: usize = 4;
+const CPU_POSITIONS: usize = 256;
+const STREAMS: usize = 16;
+const POSITIONS: usize = 512;
+
+/// CPU logits of the first positions of the first streams of logit_quality,
+/// written to CPU_LOGITS; with CPU_MXFP8 set, of the e4m3 emulation.
+#[test]
+#[ignore = "slow CPU reference; set CPU_LOGITS and LOGITS_TEXT"]
+fn cpu_logits() {
+    let model = gguf::load(&fs::read(model_path().unwrap()).unwrap()).unwrap();
+    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let ids = logit_streams(&tok, STREAMS, POSITIONS + 1);
+    cpu::mxfp8::ENABLED.store(
+        env::var("CPU_MXFP8").is_ok(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let out: Vec<f32> = std::thread::scope(|scope| {
+        let threads: Vec<_> = ids[..CPU_STREAMS]
+            .iter()
+            .map(|ids| {
+                let weights = &model.weights;
+                scope.spawn(move || {
+                    let mut engine = cpu::Engine::with_format(weights, None);
+                    let mut out = Vec::new();
+                    for &id in &ids[..CPU_POSITIONS] {
+                        engine.step(id, true);
+                        out.extend_from_slice(&engine.logits);
+                    }
+                    out
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    let bytes: Vec<u8> = out.iter().flat_map(|v| v.to_le_bytes()).collect();
+    fs::write(env::var("CPU_LOGITS").unwrap(), bytes).unwrap();
+}
+
+#[derive(Default, Clone)]
+struct Difference {
+    rows: usize,
+    cosine: f64,
+    min_cosine: f64,
+    top1: usize,
+    abs: f64,
+    max_abs: f64,
+    kl: f64,
+}
+
+// Log-probabilities, and the argmax as the greedy kernel takes it.
+fn log_softmax(logits: &[f32]) -> (Vec<f64>, usize) {
+    let mut best = 0;
+    for (i, &v) in logits.iter().enumerate() {
+        if v >= logits[best] {
+            best = i;
+        }
+    }
+    let peak = f64::from(logits[best]);
+    let total: f64 = logits.iter().map(|&v| (f64::from(v) - peak).exp()).sum();
+    let shift = peak + total.ln();
+    (
+        logits.iter().map(|&v| f64::from(v) - shift).collect(),
+        best,
+    )
+}
+
+impl Difference {
+    fn add(&mut self, a: &[f32], b: &[f32], pa: &(Vec<f64>, usize), pb: &(Vec<f64>, usize)) {
+        let (mut dot, mut aa, mut bb, mut kl) = (0f64, 0f64, 0f64, 0f64);
+        for i in 0..a.len() {
+            let (x, y) = (f64::from(a[i]), f64::from(b[i]));
+            dot += x * y;
+            aa += x * x;
+            bb += y * y;
+            self.abs += (x - y).abs() / a.len() as f64;
+            self.max_abs = self.max_abs.max((x - y).abs());
+            kl += pa.0[i].exp() * (pa.0[i] - pb.0[i]);
+        }
+        let cosine = dot / (aa * bb).sqrt();
+        self.min_cosine = if self.rows == 0 {
+            cosine
+        } else {
+            self.min_cosine.min(cosine)
+        };
+        self.cosine += cosine;
+        self.kl += kl;
+        self.top1 += usize::from(pa.1 == pb.1);
+        self.rows += 1;
+    }
+}
+
+/// Teacher-forced logits of several engines on the same text, compared with the
+/// first LOGITS_REFS of them. LOGITS_CONFIGS: "name=options;...". LOGITS_CPU:
+/// "name=file;..." of cpu_logits, compared on the positions they hold.
+#[test]
+#[ignore = "CUDA logit comparison; set LOGITS_CONFIGS and LOGITS_TEXT"]
+fn logit_quality() {
+    let model = gguf::load(&fs::read(model_path().unwrap()).unwrap()).unwrap();
+    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let ids = logit_streams(&tok, STREAMS, POSITIONS + 1);
+    let mut names = Vec::new();
+    let mut engines = Vec::new();
+    for config in env::var("LOGITS_CONFIGS").unwrap().split(';') {
+        let (name, options) = config.split_once('=').unwrap();
+        let args = cli::Args::try_parse_from(
+            ["falconrs", "--runtime", "cuda", "--context-length", "512"]
+                .into_iter()
+                .chain(options.split_whitespace()),
+        )
+        .unwrap();
+        names.push(name.to_string());
+        engines.push(cuda::Engine::from_args(&model.weights, STREAMS, 0, &args).unwrap());
+    }
+    let files = env::var("LOGITS_CPU").unwrap_or_default();
+    let mut cpu_files = Vec::new();
+    for file in files.split(';').filter(|f| !f.is_empty()) {
+        let (name, path) = file.split_once('=').unwrap();
+        names.push(name.to_string());
+        let values: Vec<f32> = fs::read(path)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        cpu_files.push(values);
+    }
+    let refs: usize = env::var("LOGITS_REFS").map_or(1, |v| v.parse().unwrap());
+    let n = names.len();
+    // Over all positions, and over the positions the CPU files hold.
+    let mut all = vec![[Difference::default(), Difference::default()]; refs * n];
+    let mut nll = vec![[(0f64, 0usize); 2]; n];
+    let vocab = 32768;
+    for pos in 0..POSITIONS {
+        let rows: Vec<_> = (0..STREAMS).map(|i| (i, pos, ids[i][pos])).collect();
+        let logits: Vec<Vec<f32>> = engines
+            .iter_mut()
+            .map(|e| {
+                e.batch(&rows, true).unwrap();
+                e.logits(STREAMS).unwrap()
+            })
+            .collect();
+        for row in 0..STREAMS {
+            let on_cpu = !cpu_files.is_empty() && row < CPU_STREAMS && pos < CPU_POSITIONS;
+            let of = |c: usize| -> Option<&[f32]> {
+                if c < logits.len() {
+                    Some(&logits[c][row * vocab..(row + 1) * vocab])
+                } else {
+                    let at = (row * CPU_POSITIONS + pos) * vocab;
+                    on_cpu.then(|| &cpu_files[c - logits.len()][at..at + vocab])
+                }
+            };
+            let probs: Vec<_> = (0..n).map(|c| of(c).map(log_softmax)).collect();
+            let next = ids[row][pos + 1];
+            for c in 0..n {
+                let Some(p) = &probs[c] else { continue };
+                for set in 0..2 {
+                    if set == 0 || on_cpu {
+                        nll[c][set].0 -= p.0[next];
+                        nll[c][set].1 += 1;
+                    }
+                }
+                for r in 0..refs {
+                    if r != c {
+                        let (a, b) = (of(r).unwrap(), of(c).unwrap());
+                        let pa = probs[r].as_ref().unwrap();
+                        for set in 0..2 {
+                            if set == 0 || on_cpu {
+                                all[r * n + c][set].add(a, b, pa, p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (set, label) in ["all positions", "positions of the CPU files"]
+        .iter()
+        .enumerate()
+    {
+        if set == 1 && cpu_files.is_empty() {
+            break;
+        }
+        println!("== {label}");
+        for c in 0..n {
+            let (sum, count) = nll[c][set];
+            if count > 0 {
+                println!(
+                    "next-token perplexity {:14} {:.4} (NLL {:.4}, {count} positions)",
+                    names[c],
+                    (sum / count as f64).exp(),
+                    sum / count as f64
+                );
+            }
+        }
+        for r in 0..refs {
+            for c in 0..n {
+                let d = &all[r * n + c][set];
+                if d.rows == 0 {
+                    continue;
+                }
+                let rows = d.rows as f64;
+                println!(
+                    "{:14} vs {:6} cos mean {:.6} min {:.4} top1 {:6.2}% |diff| mean {:.4} max {:7.3} KL {:.5} ({} rows)",
+                    names[c],
+                    names[r],
+                    d.cosine / rows,
+                    d.min_cosine,
+                    100. * d.top1 as f64 / rows,
+                    d.abs / rows,
+                    d.max_abs,
+                    d.kl / rows,
+                    d.rows
+                );
+            }
+        }
+    }
+}

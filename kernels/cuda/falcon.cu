@@ -422,13 +422,13 @@ DEVICE void stage(int *dst, const int *src, int lane) {
 // The scales of a lane's two rows, loaded together.
 typedef float Scales __attribute__((ext_vector_type(2)));
 #if MX_IN
-// One block of 32 e4m3 columns. The scales of its 16 rows come from byte Byte of
+// One block of 32 e4m3 columns, added to z. The scales of its 16 rows come from byte Byte of
 // sa: lane 4g holds row g's and lane 4g + 1 row g + 8's. Lane 4g holds column g's.
 #define MX_MMA(Byte)                                                                               \
     asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X"               \
         ".f32.e4m3.e4m3.f32.ue8m0 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "         \
         "%10, {" #Byte ",0}, %11, {" #Byte ",0};"                                                  \
-        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])                                   \
+        : "+f"(z[0]), "+f"(z[1]), "+f"(z[2]), "+f"(z[3])                                           \
         : "r"(x[0]), "r"(x[8 * Q8WordsPerRow]), "r"(x[4]), "r"(x[8 * Q8WordsPerRow + 4]),          \
           "r"(w[0]), "r"(w[32]), "r"(sa), "r"(sb))
 #endif
@@ -460,27 +460,30 @@ INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const
     }
 #elif MX_IN
     // The scale bytes of four blocks share a word, per activation row and per
-    // weight column. The FP32 accumulation is chained through the instruction.
+    // weight column.
     static_assert(Blocks % 4 == 0, "scale words cover four blocks");
     int scaleRow = row + rowInHalf + (columnPair & 1) * 8;
 #pragma unroll
-    for (int g = 0; g < Blocks / 4; ++g) {
-        unsigned sa = ((const unsigned *)s)[scaleRow * (ScalesPerRow / 4) + g];
-        unsigned sb = ((const unsigned *)d)[g * stride + col + rowInHalf];
+    for (int b = 0; b < Blocks; ++b) {
+        const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
+        const int *w = q + (b * stride + col) * 8 + lane;
+        unsigned sa = ((const unsigned *)s)[scaleRow * (ScalesPerRow / 4) + b / 4];
+        unsigned sb = ((const unsigned *)d)[b / 4 * stride + col + rowInHalf];
+        // Accumulating in the instruction (z as the next block's input) makes
+        // the driver issue one block's loads at a time: 40 registers instead of
+        // up to 160, and 6-16% slower at 1 and 64 rows. Start from zero and add.
+        float z[4] = {};
+        if (b % 4 == 0)
+            MX_MMA(0);
+        else if (b % 4 == 1)
+            MX_MMA(1);
+        else if (b % 4 == 2)
+            MX_MMA(2);
+        else
+            MX_MMA(3);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            int b = 4 * g + k;
-            const int *x = a + (row + rowInHalf) * Q8WordsPerRow + b * 8 + columnPair;
-            const int *w = q + (b * stride + col) * 8 + lane;
-            if (k == 0)
-                MX_MMA(0);
-            else if (k == 1)
-                MX_MMA(1);
-            else if (k == 2)
-                MX_MMA(2);
-            else
-                MX_MMA(3);
-        }
+        for (int i = 0; i < 4; i++)
+            acc[i] += z[i];
     }
 #else
 #pragma unroll

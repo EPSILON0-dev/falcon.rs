@@ -8,7 +8,72 @@ fn quantize(x: &[f32; 32]) -> ([i8; 32], f32) {
     (std::array::from_fn(|i| (x[i] / d).round() as i8), d)
 }
 
+// A reference for --cuda-mxfp8: every projection with e4m3 operands.
+#[cfg(test)]
+pub mod mxfp8 {
+    use crate::{
+        cuda::{e4m3, e4m3_value, mxfp8_block},
+        gguf::Tensor,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{Arc, LazyLock, Mutex},
+    };
+    pub static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    type Decoded = Arc<Vec<[f32; 32]>>;
+    static WEIGHTS: LazyLock<Mutex<HashMap<usize, Decoded>>> = LazyLock::new(Default::default);
+
+    fn decode(codes: [u8; 32], sf: u8) -> [f32; 32] {
+        let scale = 2f32.powi(i32::from(sf) - 127);
+        codes.map(|c| e4m3_value(c & 0x7f) * if c < 0x80 { scale } else { -scale })
+    }
+
+    pub fn linear(w: &Tensor, x: &[f32]) -> Vec<f32> {
+        let table: [f32; 127] = std::array::from_fn(|i| e4m3_value(i as u8));
+        let weights = WEIGHTS
+            .lock()
+            .unwrap()
+            .entry(w as *const Tensor as usize)
+            .or_insert_with(|| {
+                Arc::new(
+                    w.blocks
+                        .iter()
+                        .map(|(q, d)| {
+                            let (codes, sf) = mxfp8_block(q, *d, &table);
+                            decode(codes, sf)
+                        })
+                        .collect(),
+                )
+            })
+            .clone();
+        let input: Vec<[f32; 32]> = x
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|block| {
+                let peak = block.iter().fold(0f32, |a, b| a.max(b.abs()));
+                let sf = crate::cuda::ue8m0_for(peak);
+                let inverse = 2f32.powi(127 - i32::from(sf));
+                decode(block.map(|v| e4m3(v * inverse, &table)), sf)
+            })
+            .collect();
+        weights
+            .chunks_exact(input.len())
+            .map(|row| {
+                row.iter()
+                    .zip(&input)
+                    .map(|(w, a)| w.iter().zip(a).map(|(w, a)| w * a).sum::<f32>())
+                    .sum()
+            })
+            .collect()
+    }
+}
+
 fn linear(w: &Tensor, x: &[f32]) -> Vec<f32> {
+    #[cfg(test)]
+    if mxfp8::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return mxfp8::linear(w, x);
+    }
     let input: Vec<_> = x.as_chunks::<32>().0.iter().map(quantize).collect();
     w.blocks
         .chunks_exact(input.len())
@@ -192,6 +257,9 @@ pub struct Engine<'a> {
     layers: Vec<Layer<'a>>,
     embedding: &'a Tensor,
     output_norm: &'a Tensor,
+    // Of the last sampled step.
+    #[cfg(test)]
+    pub logits: Vec<f32>,
 }
 impl<'a> Engine<'a> {
     pub fn with_format(w: &'a Weights, format: Option<Format>) -> Self {
@@ -214,6 +282,8 @@ impl<'a> Engine<'a> {
             layers,
             embedding: &w["token_embd.weight"],
             output_norm: &w["output_norm.weight"],
+            #[cfg(test)]
+            logits: Vec::new(),
         }
     }
     pub fn step(&mut self, id: usize, sample: bool) -> usize {
@@ -228,12 +298,17 @@ impl<'a> Engine<'a> {
             return 0;
         }
         let logits = linear(self.embedding, &norm(&x, self.output_norm));
-        logits
+        let best = logits
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(b.1))
             .unwrap()
-            .0
+            .0;
+        #[cfg(test)]
+        {
+            self.logits = logits;
+        }
+        best
     }
 }
 

@@ -228,7 +228,7 @@ impl Mxfp8 {
 
 // The magnitude of an e4m3 code 0..=126: 3 mantissa bits, exponent bias 7,
 // subnormals below 2^-6. Code 127 is NaN and there is no infinity.
-fn e4m3_value(code: u8) -> f32 {
+pub(crate) fn e4m3_value(code: u8) -> f32 {
     let (exponent, mantissa) = (i32::from(code >> 3), f32::from(code & 7));
     if exponent == 0 {
         mantissa / 8. / 64.
@@ -238,7 +238,7 @@ fn e4m3_value(code: u8) -> f32 {
 }
 
 // Round to nearest, ties to the even code, saturating at 448.
-fn e4m3(x: f32, table: &[f32; 127]) -> u8 {
+pub(crate) fn e4m3(x: f32, table: &[f32; 127]) -> u8 {
     let magnitude = x.abs();
     let above = table.partition_point(|&v| v < magnitude).min(126);
     let code = if above == 0 {
@@ -256,12 +256,12 @@ fn e4m3(x: f32, table: &[f32; 127]) -> u8 {
 
 // The ue8m0 byte, a biased exponent, for values up to `peak`: the smallest power
 // of two that keeps them within 448, as in store_activation.
-fn ue8m0_for(peak: f32) -> u8 {
+pub(crate) fn ue8m0_for(peak: f32) -> u8 {
     (((peak.to_bits() + 0x1f_ffff) >> 23) as i32 - 8).clamp(0, 253) as u8
 }
 
 // One block of 32 weights: e4m3 codes and their shared scale byte.
-fn mxfp8_block(block: &[i8; 32], scale: f32, table: &[f32; 127]) -> ([u8; 32], u8) {
+pub(crate) fn mxfp8_block(block: &[i8; 32], scale: f32, table: &[f32; 127]) -> ([u8; 32], u8) {
     let values = block.map(|v| v as f32 * scale);
     let sf = ue8m0_for(values.iter().fold(0f32, |a, b| a.max(b.abs())));
     let inverse = f32::from_bits((254 - u32::from(sf)) << 23);
