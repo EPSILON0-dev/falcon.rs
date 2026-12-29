@@ -136,6 +136,22 @@ fn benchmark(
         let mut rows: Vec<_> = (0..width).map(|i| (i, 0, 0)).collect();
         // Warm both the prompt and decode paths, including device JIT.
         engine.batch(&rows, true)?;
+        // Force a fixed number of steps even if a sequence emits EOS.
+        let interval = args.sync_every.unwrap_or(1) as usize;
+        let chunks = || {
+            (from..from + 64)
+                .step_by(interval)
+                .map(|pos| (pos, interval.min(from + 64 - pos)))
+        };
+        // Run the shapes of the timed chunks first, so that no graph is captured
+        // under the timer. The last position of a chunk decides its attention
+        // splits. The prompt starts at position 0, which resets the Mamba state
+        // and convolution history, and each KV position written here is written
+        // again before it is read, so these steps change no token.
+        for (pos, steps) in chunks() {
+            rows.iter_mut().for_each(|row| row.1 = pos + steps - 1);
+            engine.batch(&rows, true)?;
+        }
         let start = Instant::now();
         let mut next = Vec::new();
         for (pos, _) in prompts[0].iter().enumerate() {
@@ -150,10 +166,7 @@ fn benchmark(
         let mut stops = 0;
         let mut trace = vec![];
         let start = Instant::now();
-        // Force a fixed number of steps even if a sequence emits EOS.
-        let interval = args.sync_every.unwrap_or(1) as usize;
-        for pos in (from..from + 64).step_by(interval) {
-            let steps = interval.min(from + 64 - pos);
+        for (pos, steps) in chunks() {
             for (slot, p, id) in &mut rows {
                 *p = pos;
                 *id = next[*slot] as usize;

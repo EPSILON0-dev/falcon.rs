@@ -32,6 +32,11 @@ instead of right after the prompt, to measure decode speed with a long
 context (P + 64 must not exceed the context length). The skipped KV cache
 positions are zero, so this measures speed, not generated text.
 
+Before the prompt, the benchmark runs one step at the last position of each
+timed chunk, so their graphs are captured outside the timer. Binaries without
+this pay one capture, or a whole `--sync-every` chunk without a graph, inside
+the timed window at late positions; compare `chunk_p50` with them.
+
 ## HTTP
 
 ```sh
