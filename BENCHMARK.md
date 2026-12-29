@@ -103,6 +103,10 @@ INT8 Mamba state and FP16 KV in both runs. Loading is outside the timer.
 The FP16 HTTP test matched isolated outputs for 68 concurrent requests.
 This checks batching consistency, not quality against a full-precision model.
 
+`python tests/attention.py` compiles the attention kernels and compares their
+output before quantization with FP64 attention, with single and split-K
+launches, for FP16 and INT8 KV (it needs numpy, clang++ and the GPU).
+
 ## GPU feedback between decode steps
 
 `target/release/falconrs --turbo --benchmark --sync-every 8` uploads the
