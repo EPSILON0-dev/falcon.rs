@@ -110,3 +110,45 @@ On the RTX 4060 Ti, two passes at 256 slots averaged 32074, 32003 and
 32125 aggregate tokens/s for N=1, 8 and 64 respectively. All 16384 token
 IDs matched the pre-change trace, including a separate N=7 tail test.
 At one slot, N=1 and 64 averaged 218.8 and 223.5 tokens/s.
+
+## Combined projections and tiled FP16 keys
+
+RTX 4060 Ti, `--turbo --benchmark --batch-size N`, default FP16 KV,
+2048 capacity, 20 prompt tokens and 64 decode steps. A is the build
+with warp-based INT8 KV packing. B additionally combines Q/K/V and
+FFN up/gate projections and tiles FP16 keys by 32 positions. Each
+batch size ran in A, B, B, A order. Rates are aggregate decode tokens/s.
+
+| Slots | A | B | Mean change |
+|---|---:|---:|---:|
+| 256 | 30229, 29900 | 32428, 32873 | +8.6% |
+| 64 | 19166, 19290 | 22317, 21986 | +15.2% |
+| 16 | 6069, 5970 | 7441, 7523 | +24.3% |
+
+The final A and B traces matched at each width. GPU clocks and desktop
+load were uncontrolled. These short runs do not measure long-context
+throughput. The CUDA test cuda_fp16_key_tiles_match_linear_layout compares
+288 positions against the linear fallback used for capacities indivisible
+by 32. Warp-parallel softmax changed greedy outputs and was reverted.
+
+## Short and nearly full contexts
+
+Run `make benchmark-contexts` to test 1, 64 and 256 streams in both
+modes with Turbo and 2048 tokens per stream. For a single long run use
+`make benchmark BENCH_ARGS="--turbo --batch-size 64 --full-context"`.
+
+The short run starts immediately after the 20-token prompt. With
+`--full-context`, each stream continues greedy decoding for 1939 untimed
+steps, even after EOS. The 64 timed steps process context tokens 1960
+through 2023 (one-based, including the prompt). Only timed predictions
+appear in `--trace`. The timer starts at the same position for all streams,
+including when a `--sync-every` chunk would cross that boundary.
+
+Aggregate decode tokens/s on RTX 4060 Ti, one run per configuration,
+default FP16 KV cache and `--sync-every 1`.
+
+| Streams | Short | Nearly full |
+|---:|---:|---:|
+| 1 | 291.53 | 36.83 |
+| 64 | 23124.76 | 2089.15 |
+| 256 | 34170.74 | 3934.92 |

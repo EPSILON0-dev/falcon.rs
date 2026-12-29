@@ -5,7 +5,7 @@ use crate::{
     gguf::{Tensor, Weights},
 };
 use std::{
-    ffi::{CString, c_char, c_int, c_uint, c_void},
+    ffi::{c_char, c_int, c_uint, c_void, CString},
     ptr,
     sync::Arc,
 };
@@ -242,14 +242,26 @@ impl Engine {
     fn zeros(&mut self, count: usize) -> Result<DevicePtr> {
         self.alloc(count * 4, None)
     }
-    fn matrix(&mut self, t: &Tensor, rows: usize, cols: usize) -> Result<(DevicePtr, DevicePtr)> {
-        if t.blocks.len() != rows * cols / 32 || rows % 8 != 0 {
+    fn matrix(
+        &mut self,
+        parts: &[(&Tensor, usize)],
+        cols: usize,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        // Stack projections sharing the same input directly in the packed layout.
+        let rows: usize = parts.iter().map(|&(_, n)| n).sum();
+        if parts
+            .iter()
+            .any(|&(t, n)| t.blocks.len() != n * cols / 32 || n % 8 != 0)
+        {
             return Err("Unexpected CUDA matrix shape".into());
         }
+        let weights = parts
+            .iter()
+            .flat_map(|(t, _)| t.blocks.chunks_exact(cols / 32));
         if self.fp16 {
             // Pack each 8x16 weight tile as two half2 registers per lane.
             let mut data = vec![0u16; rows * cols];
-            for (r, blocks) in t.blocks.chunks_exact(cols / 32).enumerate() {
+            for (r, blocks) in weights.enumerate() {
                 for (b, (block, scale)) in blocks.iter().enumerate() {
                     for (j, &v) in block.iter().enumerate() {
                         let offset = ((b * 2 + j / 16) * rows + r / 8 * 8) * 16
@@ -263,8 +275,8 @@ impl Engine {
             return Ok((self.alloc(data.len() * 2, Some(data.as_ptr().cast()))?, 0));
         }
         let mut q = vec![0i8; rows * cols];
-        let mut d = vec![0f32; t.blocks.len()];
-        for (r, blocks) in t.blocks.chunks_exact(cols / 32).enumerate() {
+        let mut d = vec![0f32; rows * cols / 32];
+        for (r, blocks) in weights.enumerate() {
             for (b, (block, scale)) in blocks.iter().enumerate() {
                 d[b * rows + r] = *scale;
                 for (j, &v) in block.iter().enumerate() {
@@ -465,26 +477,27 @@ impl Engine {
         macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, 1, &[$($arg as u64),+])? } }
         macro_rules! proj {
             ($weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
-                let (q, d) = self.matrix($weight, $rows, $cols)?;
+                proj!([($weight, $rows)], $cols, $dst, $a, $s);
+            }};
+            ([$(($weight:expr, $rows:expr)),+], $cols:expr, $dst:expr, $a:expr, $s:expr) => {{
+                let rows = 0usize $(+ $rows)+;
+                let (q, d) = self.matrix(&[$(($weight, $rows)),+], $cols)?;
                 self.op(
                     "gemm",
-                    ($rows as usize).next_multiple_of(128),
+                    rows.next_multiple_of(128),
                     4,
-                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows],
+                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, rows as u64],
                 )?;
             }};
         }
         let x = z!(512);
-        let q = z!(512);
-        let k = z!(128);
-        let v = z!(128);
+        let qkv = z!(768);
         let scores = z!(context * 8);
         let att_out = z!(512);
         let input = z!(1688);
         let conv = z!(896);
         let m_out = z!(512);
-        let up = z!(768);
-        let gate = z!(768);
+        let up_gate = z!(1536);
         let down = z!(512);
         // Both GEMMs read complete activation tiles and mask their stores.
         let ma = self.alloc(
@@ -506,7 +519,7 @@ impl Engine {
             }
         }
         let rope = self.floats(&table)?;
-        let (embedding, embedding_scale) = self.matrix(&w["token_embd.weight"], 32768, 512)?;
+        let (embedding, embedding_scale) = self.matrix(&[(&w["token_embd.weight"], 32768)], 512)?;
         op!("embed", 512, meta, embedding, embedding_scale, x);
         for i in 0..24 {
             let weight = |name: &str| &w[&format!("blk.{i}.{name}")];
@@ -522,17 +535,25 @@ impl Engine {
                 a,
                 s
             );
-            proj!(weight("attn_q.weight"), 512, 512, q, a, s);
-            proj!(weight("attn_k.weight"), 128, 512, k, a, s);
-            proj!(weight("attn_v.weight"), 128, 512, v, a, s);
+            proj!(
+                [
+                    (weight("attn_q.weight"), 512),
+                    (weight("attn_k.weight"), 128),
+                    (weight("attn_v.weight"), 128)
+                ],
+                512,
+                qkv,
+                a,
+                s
+            );
             proj!(weight("ssm_in.weight"), 1688, 512, input, a, s);
             let kv_words = context * if int8 { 66 } else { 128 };
             let keys = self.alloc(kv_words * c * 2, None)?;
             let values = self.alloc(kv_words * c * 2, None)?;
             // Fork after all projections have consumed the normalized input.
             let branch_start = self.ops.len();
-            op!("rotary", 256, rope, meta, q, k, v, keys, values);
-            op!("attention", 256, meta, q, keys, values, scores, a, s);
+            op!("rotary", 256, rope, meta, qkv, keys, values);
+            op!("attention", 256, meta, qkv, keys, values, scores, a, s);
             proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
@@ -555,18 +576,24 @@ impl Engine {
             let dt = self.floats(&weight("ssm_dt.bias").floats)?;
             let decay = self.floats(&weight("ssm_a").floats)?;
             let skip = self.floats(&weight("ssm_d").floats)?;
-            op!(
-                "mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms
-            );
+            op!("mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms);
             proj!(weight("ssm_out.weight"), 512, 768, m_out, ma, ms);
 
             let ffn_norm = self.floats(&weight("ffn_norm").floats)?;
             op!("norm_pack", 128, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
             self.ops.last_mut().unwrap().join = true;
-            proj!(weight("ffn_up.weight"), 768, 512, up, a, s);
-            proj!(weight("ffn_gate.weight"), 768, 512, gate, a, s);
-            op!("swiglu", 768, up, gate, a, s);
+            proj!(
+                [
+                    (weight("ffn_up.weight"), 768),
+                    (weight("ffn_gate.weight"), 768)
+                ],
+                512,
+                up_gate,
+                a,
+                s
+            );
+            op!("swiglu", 768, up_gate, a, s);
             proj!(weight("ffn_down.weight"), 512, 768, down, a, s);
         }
         self.prefill_end = self.ops.len();

@@ -31,3 +31,11 @@ download-model:
 	wget -O "$$tmp" '$(MODEL_URL)'; \
 	test "$$(head -c 4 "$$tmp")" = GGUF || { echo "Invalid GGUF download" >&2; exit 1; }; \
 	mv "$$tmp" '$(MODEL)'
+
+.PHONY: benchmark-contexts
+benchmark-contexts: build download-model
+	@set -e; for mode in "" "--full-context"; do \
+		for n in 1 64 256; do \
+			$(TARGET_DIR)/release/falconrs --benchmark --turbo --batch-size $$n $$mode; \
+		done; \
+	done

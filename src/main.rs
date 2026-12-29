@@ -112,9 +112,6 @@ fn benchmark(
     trace_path: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
-    if args.context_length < 84 {
-        return Err("Benchmark requires at least 84 context tokens".into());
-    }
     let width = args.batch_size as usize;
     {
         let mut engine = cuda::Engine::from_args(&model.weights, width, target, args)?;
@@ -123,6 +120,11 @@ fn benchmark(
             .collect();
         let len = prompts[0].len();
         assert!(prompts.iter().all(|p| p.len() == len));
+        let timed_start = if args.full_context { 1960 - 1 } else { len };
+        let end = timed_start + 64;
+        if end > args.context_length as usize {
+            return Err(format!("Benchmark requires at least {end} context tokens").into());
+        }
         let mut rows: Vec<_> = (0..width).map(|i| (i, 0, 0)).collect();
         // Warm both the prompt and decode paths, including device JIT.
         engine.batch(&rows, true)?;
@@ -139,19 +141,30 @@ fn benchmark(
         let mut samples = vec![];
         let mut stops = 0;
         let mut trace = vec![];
-        let start = Instant::now();
         // Force a fixed number of steps even if a sequence emits EOS.
         let interval = args.sync_every.unwrap_or(1) as usize;
-        for pos in (len..len + 64).step_by(interval) {
-            let steps = interval.min(len + 64 - pos);
+        let mut pos = len;
+        let mut start = Instant::now();
+        while pos < end {
+            if pos == timed_start {
+                start = Instant::now();
+            }
+            let boundary = if pos < timed_start { timed_start } else { end };
+            let steps = interval.min(boundary - pos);
             for (slot, p, id) in &mut rows {
                 *p = pos;
                 *id = next[*slot] as usize;
             }
             let t = Instant::now();
             let chunk = engine.decode_chunk(&rows, steps)?;
-            samples.push(t.elapsed());
+            let elapsed = t.elapsed();
             let split = chunk.len() - width;
+            pos += steps;
+            if pos <= timed_start {
+                next.copy_from_slice(&chunk[split..]);
+                continue;
+            }
+            samples.push(elapsed);
             stops += next
                 .iter()
                 .chain(&chunk[..split])
@@ -166,7 +179,7 @@ fn benchmark(
             fs::write(path, format!("{trace:?}"))?;
         }
         println!(
-            "streams={width} prompt={len} first={first:.3}s generated={} seconds={seconds:.3} per_stream={:.2} total={:.2} sync_every={interval} chunk_p50={:?} chunk_p95={:?} eos={stops}",
+            "streams={width} prompt={len} context_before_decode={timed_start} first={first:.3}s generated={} seconds={seconds:.3} per_stream={:.2} total={:.2} sync_every={interval} chunk_p50={:?} chunk_p95={:?} eos={stops}",
             64 * width,
             64. / seconds,
             (64 * width) as f64 / seconds,

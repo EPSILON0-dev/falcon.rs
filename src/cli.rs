@@ -65,10 +65,13 @@ pub struct Args {
     /// Measure CUDA decode throughput over 64 steps after a 20-token prompt.
     #[arg(long, help_heading="Benchmark", conflicts_with_all=["server","prompt","device_list"])]
     pub benchmark: bool,
+    /// Generate until the 1960th context token before timing 64 steps.
+    #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
+    pub full_context: bool,
     /// Decode N steps before reading GPU results (1–64, default 1).
     #[arg(long, help_heading="Benchmark", requires="benchmark", value_parser=clap::value_parser!(u32).range(1..=64))]
     pub sync_every: Option<u32>,
-    /// Write generated token IDs as a JSON array.
+    /// Write timed token IDs as a JSON array.
     #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
     pub trace: Option<std::path::PathBuf>,
     /// CUDA fast + INT8 state + parallel graphs. Defaults to 256 slots and 2K context.

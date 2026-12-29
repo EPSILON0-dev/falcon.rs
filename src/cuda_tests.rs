@@ -105,3 +105,34 @@ fn state_precision_trace() {
     }
     fs::write(env::var("TRACE").unwrap(), format!("{trace:?}")).unwrap();
 }
+
+#[test]
+#[ignore = "requires local GGUF and CUDA"]
+fn cuda_fp16_key_tiles_match_linear_layout() -> Result<(), Box<dyn Error>> {
+    let model = gguf::load(&fs::read(model_path()?)?)?;
+    let mut reference = Vec::new();
+    // A non-multiple of 32 uses linear keys. Exercise the last tile of
+    // the aligned layout and the switch to global attention scratch.
+    for capacity in ["289", "288"] {
+        let args = cli::Args::try_parse_from([
+            "falconrs",
+            "--turbo",
+            "--context-length",
+            capacity,
+            "--kv-cache-format",
+            "fp16",
+        ])?;
+        let mut engine = cuda::Engine::from_args(&model.weights, 16, 0, &args)?;
+        let mut trace = Vec::new();
+        for pos in 0..288 {
+            let rows = [(15, pos, 500 + pos), (0, pos, 1000 + pos)];
+            trace.extend(engine.batch(&rows, true)?);
+        }
+        if capacity == "289" {
+            reference = trace;
+        } else {
+            assert_eq!(trace, reference);
+        }
+    }
+    Ok(())
+}

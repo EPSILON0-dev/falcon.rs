@@ -330,46 +330,44 @@ KERNEL void tensor(const int *q, const float *d, const int *a, const float *s, i
 #endif
 #if KV_INT8
 // Each head occupies 33 half words: 64 signed bytes followed by a half scale.
-// One work item owns the head, so publishing the scale needs no barrier.
-DEVICE void pack_head(half *dst, const float *x) {
-    float peak = 0;
-    for (int i = 0; i < HeadWidth; ++i)
-        peak = fmax(peak, fabs(x[i]));
-    float scale = peak / 127.f;
-    vstore_half(scale, 32, dst);
-    float denom = scale == 0 ? 1.f : scale;
-    for (int i = 0; i < HeadWidth; ++i)
-        ((char *)dst)[i] = convert_char_sat(round(x[i] / denom));
-}
-DEVICE void cache_heads(half *keys, half *values, const float *k, const float *v,
-                        const float *table) {
-    float rotated[HeadWidth], value[HeadWidth];
-    for (int i = 0; i < 32; ++i) {
-        float c = table[i], s = table[i + 32];
-        rotated[i] = k[i] * c - k[i + 32] * s;
-        rotated[i + 32] = k[i] * s + k[i + 32] * c;
+// One warp packs a head. Each lane owns the same pair as the rotary transform.
+DEVICE void pack_head(half *dst, int lane, float lo, float hi) {
+    float peak = fmax(fabs(lo), fabs(hi));
+    for (int mask = 16; mask; mask /= 2) {
+        float other;
+        asm("shfl.sync.bfly.b32 %0, %1, %2, 31, 0xffffffff;" : "=f"(other) : "f"(peak), "r"(mask));
+        peak = fmax(peak, other);
     }
-    for (int i = 0; i < HeadWidth; ++i)
-        value[i] = v[i];
-    pack_head(keys, rotated);
-    pack_head(values, value);
+    float scale = peak / 127.f;
+    if (!lane)
+        vstore_half(scale, 32, dst);
+    float denom = scale == 0 ? 1.f : scale;
+    ((char *)dst)[lane] = convert_char_sat(round(lo / denom));
+    ((char *)dst)[lane + 32] = convert_char_sat(round(hi / denom));
 }
 DEVICE float read_kv(const half *src, int t, int channel) {
     src += t * KV_STRIDE + channel / HeadWidth * HEAD_WORDS;
     return ((const char *)src)[channel % HeadWidth] * vload_half(32, src);
 }
 #else
+// Keep each warp's 32 consecutive positions together across all key channels.
+// Fall back to the original layout for capacities with a partial final tile.
+DEVICE int key_index(int channel, int t) {
+    if (CONTEXT % 32)
+        return channel * CONTEXT + t;
+    return (t / 32 * KvWidth + channel) * 32 + t % 32;
+}
 DEVICE float read_kv(const half *src, int t, int channel) {
     return vload_half(t * KvWidth + channel, src);
 }
 #endif
 
-KERNEL void rotary(const float *table, const int *meta, float *q, const float *k, const float *v,
+KERNEL void rotary(const float *table, const int *meta, float *q,
                    half *keys, half *values) {
     meta += ROW * MetaWidth;
-    q += ROW * ModelWidth;
-    k += ROW * KvWidth;
-    v += ROW * KvWidth;
+    q += ROW * (ModelWidth + 2 * KvWidth);
+    const float *k = q + ModelWidth;
+    const float *v = k + KvWidth;
     keys += KV_OFFSET;
     values += KV_OFFSET;
     int i = get_global_id(0), j = i / 32 * HeadWidth + i % 32, pos = meta[Position];
@@ -377,21 +375,19 @@ KERNEL void rotary(const float *table, const int *meta, float *q, const float *k
     float a = q[j], b = q[j + 32];
     q[j] = a * c - b * s;
     q[j + 32] = a * s + b * c;
-#if KV_INT8
-    if (i < 2) {
-        int p = pos * KV_STRIDE + i * HEAD_WORDS;
-        cache_heads(keys + p, values + p, k + i * HeadWidth, v + i * HeadWidth,
-                    table + pos * HeadWidth);
-    }
-#else
     if (i < HeadWidth) {
+#if KV_INT8
+        int p = pos * KV_STRIDE + i / 32 * HEAD_WORDS;
+        pack_head(keys + p, i % 32, k[j] * c - k[j + 32] * s, k[j] * s + k[j + 32] * c);
+        pack_head(values + p, i % 32, v[j], v[j + 32]);
+#else
         int p = pos * KvWidth + j;
-        vstore_half(k[j] * c - k[j + 32] * s, j * CONTEXT + pos, keys);
-        vstore_half(k[j] * s + k[j + 32] * c, (j + 32) * CONTEXT + pos, keys);
+        vstore_half(k[j] * c - k[j + 32] * s, key_index(j, pos), keys);
+        vstore_half(k[j] * s + k[j + 32] * c, key_index(j + 32, pos), keys);
         vstore_half(v[j], p, values);
         vstore_half(v[j + 32], p + 32, values);
-    }
 #endif
+    }
 }
 
 // Each head shares its softmax across the 64 value channels.
@@ -401,7 +397,7 @@ KERNEL void attention(const int *meta, const float *q, const half *keys, const h
     __attribute__((shared)) static float local_scores[4][SharedPositions];
     __attribute__((shared)) static float denominator[4];
     meta += ROW * MetaWidth;
-    q += ROW * ModelWidth;
+    q += ROW * (ModelWidth + 2 * KvWidth);
     keys += KV_OFFSET;
     int warp = reg_tid_x() / 32;
     int h = reg_cta_x() * 4 + warp, n = meta[Position] + 1;
@@ -417,7 +413,7 @@ KERNEL void attention(const int *meta, const float *q, const half *keys, const h
 #if KV_INT8
             sum += q[h * HeadWidth + i] * read_kv(keys, t, offset + i);
 #else
-            sum += q[h * HeadWidth + i] * vload_half((offset + i) * CONTEXT + t, keys);
+            sum += q[h * HeadWidth + i] * vload_half(key_index(offset + i, t), keys);
 #endif
 
         scores[t] = sum / 8.f;
@@ -523,9 +519,9 @@ KERNEL void mamba(const int *meta, const float *input, const float *xbc, State *
     store_activation((sum + xbc[i] * d[h]) * silu(input[i]), i, out, scales);
 }
 
-KERNEL void swiglu(const float *up, const float *gate, char *out, float *scales) {
-    int i = get_global_id(0), k = ROW * FfnWidth + i;
-    store_activation(up[k] * silu(gate[k]), i, out, scales);
+KERNEL void swiglu(const float *up, char *out, float *scales) {
+    int i = get_global_id(0), k = ROW * (2 * FfnWidth) + i;
+    store_activation(up[k] * silu(up[k + FfnWidth]), i, out, scales);
 }
 // Four warps per stream. Equal logits select the last index.
 KERNEL void greedy(const float *logits, int *result, int *meta) {
