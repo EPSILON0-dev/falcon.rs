@@ -429,6 +429,8 @@ pub struct Engine {
     submitted: (usize, bool),
     // A driver error while running: the context is usually unusable after one.
     failed: bool,
+    // A graph did not fit in memory: no more of them are captured.
+    graphs_oom: bool,
     // Steps replayed from a graph that an earlier call captured.
     #[cfg(test)]
     pub cached_steps: usize,
@@ -512,14 +514,23 @@ impl Engine {
     }
     fn memory_error(&self, int8: bool, free: usize, total: usize) -> String {
         let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+        // The buffers fit by their sizes, yet allocating them failed.
+        let shortage = if self.bytes > free {
+            format!("but only {:.1} of {:.1} GiB is free", gib(free), gib(total))
+        } else {
+            format!(
+                "and allocating them failed although {:.1} of {:.1} GiB was free: memory is \
+                 fragmented, or another process took some in the meantime",
+                gib(free),
+                gib(total)
+            )
+        };
         format!(
-            "Not enough GPU memory: {} slots of {} tokens need {:.1} GiB, but only {:.1} of \
-             {:.1} GiB is free. Lower --batch-size or --context-length{}.",
+            "Not enough GPU memory: {} slots of {} tokens need {:.1} GiB, {shortage}. \
+             Lower --batch-size or --context-length{}.",
             self.capacity,
             self.context_len,
             gib(self.bytes),
-            gib(free),
-            gib(total),
             if int8 {
                 ""
             } else {
@@ -746,6 +757,7 @@ impl Engine {
             graphs: Vec::with_capacity(GRAPHS),
             submitted: (0, false),
             failed: false,
+            graphs_oom: false,
             #[cfg(test)]
             cached_steps: 0,
             branch: ptr::null_mut(),
@@ -890,6 +902,7 @@ impl Engine {
         engine.setup(w, int8, half_state, i8_state)?;
         engine.planning = false;
         engine.ops.clear();
+        // Read before anything is allocated, also for the report of a failure.
         let (free, total) = engine.memory()?;
         if engine.bytes > free {
             return Err(engine.memory_error(int8, free, total));
@@ -899,7 +912,6 @@ impl Engine {
             if error != NO_MEMORY {
                 return Err(error);
             }
-            let (free, total) = engine.memory()?;
             return Err(engine.memory_error(int8, free, total));
         }
         if args.turbo || args.cuda_graphs || args.cuda_parallel {
@@ -1316,7 +1328,7 @@ impl Engine {
             let cached = self.graphs.iter().position(|g| g.0 == shape);
             // Taken out of the cache; it returns once it has run.
             let mut graph = cached.map(|i| self.graphs.remove(i).1);
-            if graph.is_none() && !self.capture.is_null() {
+            if graph.is_none() && !self.capture.is_null() && !self.graphs_oom {
                 // Capture a shape on first sight: most come back, and a capture
                 // costs less than two steps without a graph. Replay on the default
                 // stream so synchronous metadata and result copies remain ordered.
@@ -1332,11 +1344,12 @@ impl Engine {
                     (self.driver.graph_destroy)(captured);
                 }
                 match built? {
-                    // Graphs only save time: free them all and run without one.
+                    // Graphs only save time: run without this one and stop
+                    // capturing. The cached ones have their memory and keep
+                    // replaying; freed, they could not be captured again.
                     OUT_OF_MEMORY => {
-                        for (_, exec) in self.graphs.drain(..) {
-                            (self.driver.exec_destroy)(exec);
-                        }
+                        self.graphs_oom = true;
+                        eprintln!("CUDA: out of memory for a launch graph; capturing no more");
                     }
                     code => {
                         check(code, "instantiate")?;
