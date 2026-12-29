@@ -723,12 +723,7 @@ impl Engine {
                 "compute capability",
             )?;
             check_device(major, minor)?;
-            check(
-                (driver.ctx_create)(&mut context, 0, dev),
-                "context creation",
-            )?;
         }
-        let fp16 = args.cuda_fp16;
         if args.cuda_mxfp8 && (major, minor) != (12, 0) {
             return Err(format!(
                 "--cuda-mxfp8 needs a Blackwell GPU of compute capability 12.0, this one is \
@@ -736,6 +731,15 @@ impl Engine {
             ));
         }
         let mxfp8 = Mxfp8::new(args.cuda_mxfp8, args.cuda_mxfp8_int8.as_deref())?;
+        // Only the Engine destroys the context: nothing may return between its
+        // creation and the Engine's.
+        unsafe {
+            check(
+                (driver.ctx_create)(&mut context, 0, dev),
+                "context creation",
+            )?;
+        }
+        let fp16 = args.cuda_fp16;
         let tensor = major >= 8 && (capacity >= 16 || fp16 || mxfp8.enabled);
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
