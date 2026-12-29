@@ -1,3 +1,4 @@
+use crate::tokenizer;
 use std::{
     collections::HashMap,
     io::{self, ErrorKind::InvalidData},
@@ -195,6 +196,7 @@ fn read_tensor(name: &str, kind: Kind, values: usize, src: &[u8]) -> io::Result<
 
 pub fn load(bytes: &[u8]) -> io::Result<Model> {
     let (mut model, tensors, data) = parse(bytes)?;
+    tokenizer::check(&model.tokens, &model.merges).map_err(bad)?;
     let expected = expected_tensors();
     check_tensors(&tensors, &expected)?;
     // Only what the engines use is read: other tensors cannot make us allocate.
