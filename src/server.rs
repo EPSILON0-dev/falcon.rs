@@ -10,9 +10,14 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     error::Error,
+    io,
+    net::SocketAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::{mpsc, oneshot},
+};
 use tokio_stream::wrappers::ReceiverStream;
 
 const MODEL: &str = "falcon-h1-tiny-90m";
@@ -325,6 +330,17 @@ fn emit_all(
     }
 }
 
+// TcpListener::bind, but with a longer accept queue than its 128: the kernel drops
+// the connections that do not fit, and those clients retry about 1 s later.
+fn listen(ip: &str, port: u16, backlog: u32) -> io::Result<TcpListener> {
+    let address = SocketAddr::new(ip.parse().map_err(io::Error::other)?, port);
+    // --server-ip only takes IPv4 addresses.
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(backlog)
+}
+
 pub fn run(
     model: &Model,
     tok: &Tokenizer,
@@ -347,10 +363,8 @@ pub fn run(
         .route("/v1/completions",post(submit))
         .route("/v1/chat/completions",post(submit))
         .layer(DefaultBodyLimit::max(256*1024)).with_state(tx);
-    let listener = runtime.block_on(tokio::net::TcpListener::bind((
-        args.server_ip.as_str(),
-        port,
-    )))?;
+    let backlog = batch.max(1024) as u32;
+    let listener = runtime.block_on(async { listen(&args.server_ip, port, backlog) })?;
     eprintln!(
         "Listening on http://{} ({batch} slots, {context} tokens each)",
         listener.local_addr()?
