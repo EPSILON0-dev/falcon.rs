@@ -71,7 +71,36 @@ fn check(code: CuResult, op: &str) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("CUDA {op} failed: error {code}"))
+        Err(format!("CUDA {op} failed: {}", error_text(code)))
+    }
+}
+
+// The driver's name and description of an error code. Looked up only when one
+// occurs, through a handle of its own: check has no Driver.
+fn error_text(code: CuResult) -> String {
+    type Lookup = unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult;
+    let mut parts = vec![];
+    unsafe {
+        let library = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if !library.is_null() {
+            for symbol in [c"cuGetErrorName", c"cuGetErrorString"] {
+                let p = libc::dlsym(library, symbol.as_ptr());
+                if p.is_null() {
+                    continue;
+                }
+                let lookup = std::mem::transmute::<*mut c_void, Lookup>(p);
+                let mut text = ptr::null();
+                if lookup(code, &mut text) == 0 && !text.is_null() {
+                    let text = std::ffi::CStr::from_ptr(text);
+                    parts.push(text.to_string_lossy().into_owned());
+                }
+            }
+            libc::dlclose(library);
+        }
+    }
+    match &parts[..] {
+        [name, description] => format!("{name} ({description}), error {code}"),
+        _ => format!("error {code}"),
     }
 }
 
@@ -168,11 +197,66 @@ pub fn devices() -> Vec<String> {
 // Desktop and datacenter targets known to clang, as compute capability * 10.
 const GPU_ARCHS: [i32; 7] = [75, 80, 86, 89, 90, 100, 120];
 
-// Newer or unlisted devices use the closest older target.
-fn gpu_arch(major: i32, minor: i32) -> i32 {
-    let device = major * 10 + minor;
-    let newest = GPU_ARCHS.into_iter().rfind(|&arch| arch <= device);
-    newest.unwrap_or(GPU_ARCHS[0])
+// The targets to try on a device, newest first: the known ones it supports, down
+// to the oldest that has the code path (Tensor Cores need sm_80). Newer or
+// unlisted devices start at the closest older target.
+fn arch_candidates(major: i32, minor: i32, tensor: bool) -> Vec<i32> {
+    let baseline = if tensor { 80 } else { GPU_ARCHS[0] };
+    let supported = baseline..=major * 10 + minor;
+    GPU_ARCHS
+        .into_iter()
+        .rev()
+        .filter(|arch| supported.contains(arch))
+        .collect()
+}
+
+fn check_device(major: i32, minor: i32) -> Result<()> {
+    if major * 10 + minor < GPU_ARCHS[0] {
+        return Err(format!(
+            "This GPU has compute capability {major}.{minor}, the CUDA engine needs 7.5 \
+             (Turing) or newer; without CUDA options, --runtime cpu still works"
+        ));
+    }
+    Ok(())
+}
+
+enum BuildError {
+    // No other target would do better.
+    Stop(String),
+    // This target failed, an older one may work.
+    Target(String),
+}
+
+// Why clang++ could not be started.
+fn clang_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "clang++ not found: the CUDA kernels are compiled at every start, which needs \
+         clang++ on PATH"
+            .into()
+    } else {
+        format!("Cannot run clang++ for CUDA: {error}")
+    }
+}
+
+// Builds for the first of the candidates that works and returns it.
+fn first_target<T>(
+    candidates: &[i32],
+    mut build: impl FnMut(i32) -> std::result::Result<T, BuildError>,
+) -> Result<(i32, T)> {
+    for (i, &arch) in candidates.iter().enumerate() {
+        match build(arch) {
+            Ok(built) => return Ok((arch, built)),
+            Err(BuildError::Stop(error)) => return Err(error),
+            Err(BuildError::Target(error)) => match candidates.get(i + 1) {
+                // Compiler logs end in a newline.
+                Some(next) => {
+                    eprintln!("CUDA: {}\nCUDA: retrying with sm_{next}", error.trim_end())
+                }
+                None => return Err(error),
+            },
+        }
+    }
+    Err("No CUDA target for this GPU".into())
 }
 
 // Row widths of the fused per-layer projection [q | k | v | SSM input], as in
@@ -628,6 +712,7 @@ impl Engine {
                 (driver.attribute)(&mut minor, 76, dev),
                 "compute capability",
             )?;
+            check_device(major, minor)?;
             check(
                 (driver.ctx_create)(&mut context, 0, dev),
                 "context creation",
@@ -699,7 +784,8 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let i8_state = args.turbo || args.cuda_i8;
         let half_state = args.turbo || args.cuda_fast;
-        let build = |arch: &str, formats: usize, module: &mut Module| -> Result<()> {
+        let build = |arch: &str, formats: usize| -> std::result::Result<Module, BuildError> {
+            use BuildError::{Stop, Target};
             let compile = std::process::Command::new("clang++")
                 .args([
                     "-O3",
@@ -725,36 +811,44 @@ impl Engine {
                 .arg("-o")
                 .arg(&output)
                 .output()
-                .map_err(|e| format!("Cannot run clang++ for CUDA: {e}"))?;
+                .map_err(|e| Stop(clang_error(e)))?;
             let log = String::from_utf8_lossy(&compile.stderr);
             if !compile.status.success() {
-                return Err(format!("CUDA compilation failed: {log}"));
+                // As clang words it for a target newer than itself.
+                return Err(Target(
+                    if log.contains("unsupported CUDA gpu architecture") {
+                        format!("this clang++ does not support sm_{arch}: {log}")
+                    } else {
+                        format!("CUDA compilation for sm_{arch} failed: {log}")
+                    },
+                ));
             }
-            let ptx = std::fs::read(&output).map_err(|e| e.to_string())?;
-            let ptx = CString::new(ptx).map_err(|e| e.to_string())?;
-            let code = unsafe { (engine.driver.module_load)(module, ptx.as_ptr().cast()) };
-            check(code, "module load").map_err(|e| format!("{e}\n{log}"))
+            let ptx = std::fs::read(&output).map_err(|e| Stop(e.to_string()))?;
+            let ptx = CString::new(ptx).map_err(|e| Stop(e.to_string()))?;
+            let mut module = ptr::null_mut();
+            let code = unsafe { (engine.driver.module_load)(&mut module, ptx.as_ptr().cast()) };
+            match check(code, "module load") {
+                Ok(()) => Ok(module),
+                Err(e) if code == OUT_OF_MEMORY => Err(Stop(e)),
+                Err(e) => Err(Target(format!(
+                    "the driver rejected the sm_{arch} PTX: {e}\n{log}"
+                ))),
+            }
         };
         if mxfp8.enabled {
             // The block-scaled mma exists only on sm_120a: no other target.
             for formats in 0..4 {
-                let mut module = ptr::null_mut();
-                build("120a", formats, &mut module)?;
+                let module = build("120a", formats)
+                    .map_err(|(BuildError::Stop(e) | BuildError::Target(e))| e)?;
                 engine.modules.push(module);
             }
         } else {
-            // The baseline target serves older compilers and drivers.
-            let arch = gpu_arch(major, minor);
-            let baseline = if tensor { 80 } else { 75 };
-            let mut module = ptr::null_mut();
-            let mut built = build(&arch.to_string(), 0, &mut module);
-            if arch != baseline
-                && let Err(error) = &built
-            {
-                eprintln!("CUDA: sm_{arch} failed, retrying with sm_{baseline}: {error}");
-                built = build(&baseline.to_string(), 0, &mut module);
+            // Older targets serve older compilers and drivers.
+            let candidates = arch_candidates(major, minor, tensor);
+            let (arch, module) = first_target(&candidates, |arch| build(&arch.to_string(), 0))?;
+            if Some(&arch) != candidates.first() {
+                eprintln!("CUDA: using kernels built for sm_{arch}");
             }
-            built?;
             engine.modules.push(module);
         }
         engine.module = engine.modules[0];
@@ -1222,6 +1316,43 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn targets() {
+        assert_eq!(arch_candidates(12, 0, true), [120, 100, 90, 89, 86, 80]);
+        assert_eq!(
+            arch_candidates(12, 0, false),
+            [120, 100, 90, 89, 86, 80, 75]
+        );
+        // Newer and unlisted devices start at the closest older target.
+        assert_eq!(arch_candidates(13, 0, true)[0], 120);
+        assert_eq!(arch_candidates(8, 7, true), [86, 80]);
+        assert_eq!(arch_candidates(8, 0, true), [80]);
+        assert_eq!(arch_candidates(7, 5, false), [75]);
+        assert!(check_device(7, 5).is_ok());
+        let old = check_device(7, 0).unwrap_err();
+        assert!(old.contains("7.0") && old.contains("7.5"), "{old}");
+    }
+    #[test]
+    fn target_cascade() {
+        let mut tried = vec![];
+        let built = first_target(&[90, 86, 80], |arch| {
+            tried.push(arch);
+            match arch {
+                86 => Ok("module"),
+                _ => Err(BuildError::Target(format!("sm_{arch}"))),
+            }
+        });
+        assert_eq!((built, tried), (Ok((86, "module")), vec![90, 86]));
+        let all_fail =
+            first_target::<()>(&[90, 80], |arch| Err(BuildError::Target(format!("{arch}"))));
+        assert_eq!(all_fail, Err("80".into()));
+        let mut tried = 0;
+        let stopped = first_target::<()>(&[90, 80], |_| {
+            tried += 1;
+            Err(BuildError::Stop("no clang".into()))
+        });
+        assert_eq!((stopped, tried), (Err("no clang".into()), 1));
+    }
     #[test]
     fn mxfp8_weights() {
         let table = std::array::from_fn(|i| e4m3_value(i as u8));
