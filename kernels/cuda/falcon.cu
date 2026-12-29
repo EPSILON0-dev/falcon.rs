@@ -135,7 +135,7 @@ enum MetaField { Token, Position, Slot, BatchSize, MetaWidth };
 #define ROW get_global_id(1)
 #define HEAD_WORDS (KV_INT8 ? HeadWidth / 2 + 1 : HeadWidth)
 #define KV_STRIDE (2 * HEAD_WORDS)
-#define KV_OFFSET (meta[Slot] * CONTEXT * KV_STRIDE)
+#define KV_OFFSET ((size_t)meta[Slot] * CONTEXT * KV_STRIDE)
 
 DEVICE float silu(float x) {
     return x / (1.f + exp(-x));
@@ -523,18 +523,24 @@ static_assert(Tile == QueriesPerKv * WarpSize, "one thread per position, one war
 typedef half Chunk;
 constexpr int Chunks = HEAD_WORDS; // 64 signed bytes, then their half scale
 #else
-typedef unsigned Chunk __attribute__((ext_vector_type(4)));
+// Read from and written over half memory, hence may_alias.
+typedef unsigned Chunk __attribute__((ext_vector_type(4), may_alias));
 constexpr int Chunks = HeadWidth / 8;
 #endif
-typedef float Float4 __attribute__((ext_vector_type(4)));
+// A view of four neighbouring floats of TileMemory.q, hence may_alias.
+typedef float Float4 __attribute__((ext_vector_type(4), may_alias));
 
 struct TileMemory {
-    Float4 q[HeadWidth]; // the four query heads, interleaved
+    // The four query heads, interleaved. Scalars, so that each thread stores its
+    // own, aligned so that score_position can load a channel as one vector.
+    __attribute__((aligned(16))) float q[HeadWidth][QueriesPerKv];
     float scores[QueriesPerKv][Tile];
-    // Values as cached: two channels in each 32-bit word, or in each half.
-    __attribute__((aligned(16))) unsigned values[Tile][HeadWidth / 2];
+    // Values as cached: two signed bytes in each half, or two halves in each word.
 #if KV_INT8
+    half values[Tile][HeadWidth / 2];
     float scales[Tile];
+#else
+    Chunk values[Tile][Chunks];
 #endif
 };
 
@@ -582,20 +588,20 @@ DEVICE void stage_values(TileMemory &m, int t, const Chunk (&x)[Chunks]) {
 #if KV_INT8
 #pragma unroll
     for (int j = 0; j < HeadWidth / 2; ++j)
-        ((half *)m.values[t])[j] = x[j];
+        m.values[t][j] = x[j];
     m.scales[t] = from_half(x[HeadWidth / 2]);
 #else
 #pragma unroll
     for (int j = 0; j < Chunks; ++j)
-        ((Chunk *)m.values[t])[j] = x[j];
+        m.values[t][j] = x[j];
 #endif
 }
 
 DEVICE void staged_pair(const TileMemory &m, int t, int j, float &even, float &odd) {
 #if KV_INT8
-    byte_pair(((const half *)m.values[t])[j], m.scales[t], even, odd);
+    byte_pair(m.values[t][j], m.scales[t], even, odd);
 #else
-    unsigned bits = m.values[t][j];
+    unsigned bits = m.values[t][j / 4][j % 4];
     even = from_half(bits);
     odd = from_half(bits >> 16);
 #endif
@@ -610,7 +616,7 @@ DEVICE void score_position(TileMemory &m, int t, const Chunk (&key)[Chunks]) {
         head_pair(key, j, k[0], k[1]);
 #pragma unroll
         for (int c = 0; c < 2; ++c) {
-            Float4 q = m.q[2 * j + c];
+            Float4 q = *(const Float4 *)m.q[2 * j + c];
 #pragma unroll
             for (int h = 0; h < QueriesPerKv; ++h)
                 dot[h] += q[h] * k[c];
@@ -635,8 +641,11 @@ DEVICE Partial reduce_tile(TileMemory &m, int warp, int count) {
             : "f"(part.peak), "r"(mask));
         part.peak = fmax(part.peak, other);
     }
+    // Where every score is -inf, -inf - -inf would be NaN. Subtracting 0 instead
+    // gives weights of 0, that is no_positions(); NaN scores still give NaN.
+    float base = part.peak == -__builtin_inff() ? 0.f : part.peak;
     for (int t = lane; t < count; t += 32) {
-        scores[t] = exp(scores[t] - part.peak);
+        scores[t] = exp(scores[t] - base);
         part.total += scores[t];
     }
     for (int mask = 16; mask; mask /= 2) {
@@ -672,8 +681,15 @@ DEVICE Partial reduce_tile(TileMemory &m, int warp, int count) {
     return part;
 }
 
-// The only way partials are combined: always in position order.
+// The only way partials are combined: always in position order. A partial with
+// total 0 has no position with any weight, and its peak may be -inf.
 DEVICE void fold(Partial &all, const Partial &next) {
+    if (next.total == 0.f)
+        return;
+    if (all.total == 0.f) {
+        all = next;
+        return;
+    }
     float peak = fmax(all.peak, next.peak);
     float kept = exp(all.peak - peak), added = exp(next.peak - peak);
     all.total = all.total * kept + next.total * added;
@@ -708,11 +724,13 @@ DEVICE Partial read_partial(const float *src) {
 }
 
 // Normalize, then regroup the channels for store_activation, which packs one
-// warp of consecutive outputs. stage is a shared array of the warp.
+// warp of consecutive outputs. stage is a shared array of the warp. A head whose
+// scores are all -inf attends to nothing and gets zeros, not 0 / 0.
 DEVICE void store_head(const Partial &all, int h, float *stage, char *out, float *scales) {
     int lane = reg_tid_x() % 32;
-    stage[2 * lane] = all.sum[0] / all.total;
-    stage[2 * lane + 1] = all.sum[1] / all.total;
+    float total = all.total == 0.f ? 1.f : all.total;
+    stage[2 * lane] = all.sum[0] / total;
+    stage[2 * lane + 1] = all.sum[1] / total;
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
     float lo = stage[lane], hi = stage[lane + 32];
     store_activation(lo, h * HeadWidth + lane, out, scales);
