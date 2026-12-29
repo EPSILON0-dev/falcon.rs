@@ -160,7 +160,8 @@ DEVICE void do_embed(size_t row, int i, const int *meta, const char *q, const fl
     x[i] = q[offset] * d[(i / 32) * VocabSize + token];
 #endif
 }
-KERNEL void embed(const int *meta, const char *q, const float *d, float *x) {
+KERNEL void embed(const int *__restrict__ meta, const char *__restrict__ q,
+                  const float *__restrict__ d, float *__restrict__ x) {
     do_embed(ROW, get_global_id(0), meta, q, d, x);
 }
 
@@ -222,8 +223,9 @@ KERNEL void norm_pack(float *x, const float *w, const float *left, const float *
 
 // Each warp reads contiguous packed Q8 words across output channels.
 // Reuse each weight word across four streams, padding only the last tile.
-KERNEL void gemm(const int *q, const float *d, const int *a, const float *s, int blocks, float *y,
-                 const int *meta, int stride) {
+KERNEL void gemm(const int *__restrict__ q, const float *__restrict__ d, const int *__restrict__ a,
+                 const float *__restrict__ s, int blocks, float *__restrict__ y,
+                 const int *__restrict__ meta, int stride) {
     int col = get_global_id(0);
     if (col >= stride)
         return;
@@ -265,8 +267,9 @@ DEVICE void stage(int *dst, const int *src, int lane) {
 #endif
 // A warp multiplies 16 streams by 8 output channels, applying both
 // FP32 scales after each 32-element integer dot product.
-KERNEL void tensor(const int *q, const float *d, const int *a, const float *s, int blocks, float *y,
-                   const int *meta, int stride) {
+KERNEL void tensor(const int *__restrict__ q, const float *__restrict__ d,
+                   const int *__restrict__ a, const float *__restrict__ s, int blocks,
+                   float *__restrict__ y, const int *__restrict__ meta, int stride) {
     // A group of four lanes owns eight columns on two rows, eight rows apart.
     // Registers 0/1 hold the first row, 2/3 the second.
     int lane = reg_tid_x() % 32, rowInHalf = lane / 4, columnPair = lane % 4;
@@ -364,8 +367,9 @@ DEVICE float read_kv(const half *src, int t, int channel) {
 }
 #endif
 
-KERNEL void rotary(const float *table, const int *meta, float *q, const float *k, const float *v,
-                   half *keys, half *values) {
+KERNEL void rotary(const float *__restrict__ table, const int *__restrict__ meta,
+                   float *__restrict__ q, const float *__restrict__ k, const float *__restrict__ v,
+                   half *__restrict__ keys, half *__restrict__ values) {
     meta += ROW * MetaWidth;
     q += ROW * ModelWidth;
     k += ROW * KvWidth;
@@ -395,8 +399,10 @@ KERNEL void rotary(const float *table, const int *meta, float *q, const float *k
 }
 
 // Each head shares its softmax across the 64 value channels.
-KERNEL void attention(const int *meta, const float *q, const half *keys, const half *values,
-                      float *scratch, char *out, float *scales) {
+KERNEL void attention(const int *__restrict__ meta, const float *__restrict__ q,
+                      const half *__restrict__ keys, const half *__restrict__ values,
+                      float *__restrict__ scratch, char *__restrict__ out,
+                      float *__restrict__ scales) {
     // One warp owns a head through scoring, softmax and Q8 packing.
     __attribute__((shared)) static float local_scores[4][SharedPositions];
     __attribute__((shared)) static float denominator[4];
@@ -451,8 +457,9 @@ KERNEL void attention(const int *meta, const float *q, const half *keys, const h
     store_activation(hi, h * HeadWidth + lane + 32, out, scales);
 }
 
-KERNEL void conv(const int *meta, const float *input, float *history, const float *w,
-                 const float *bias, float *out) {
+KERNEL void conv(const int *__restrict__ meta, const float *__restrict__ input,
+                 float *__restrict__ history, const float *__restrict__ w,
+                 const float *__restrict__ bias, float *__restrict__ out) {
     meta += ROW * MetaWidth;
     input += ROW * SsmInputWidth;
     out += ROW * ConvWidth;
@@ -474,8 +481,10 @@ typedef half State;
 #else
 typedef float State;
 #endif
-KERNEL void mamba(const int *meta, const float *input, const float *xbc, State *state,
-                  const float *bias, const float *a, const float *d, char *out, float *scales) {
+KERNEL void mamba(const int *__restrict__ meta, const float *__restrict__ input,
+                  const float *__restrict__ xbc, State *__restrict__ state,
+                  const float *__restrict__ bias, const float *__restrict__ a,
+                  const float *__restrict__ d, char *__restrict__ out, float *__restrict__ scales) {
     meta += ROW * MetaWidth;
     input += ROW * SsmInputWidth;
     xbc += ROW * ConvWidth;
@@ -523,7 +532,8 @@ KERNEL void mamba(const int *meta, const float *input, const float *xbc, State *
     store_activation((sum + xbc[i] * d[h]) * silu(input[i]), i, out, scales);
 }
 
-KERNEL void swiglu(const float *up, const float *gate, char *out, float *scales) {
+KERNEL void swiglu(const float *__restrict__ up, const float *__restrict__ gate,
+                   char *__restrict__ out, float *__restrict__ scales) {
     int i = get_global_id(0), k = ROW * FfnWidth + i;
     store_activation(up[k] * silu(gate[k]), i, out, scales);
 }
