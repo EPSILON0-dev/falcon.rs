@@ -97,7 +97,8 @@ pub struct Args {
     /// Use FP16 Tensor Core projections with FP32 accumulation (SM 8.0+).
     #[arg(long, help_heading = "CUDA", conflicts_with = "cuda_async")]
     pub cuda_fp16: bool,
-    /// Double-buffer weight loads on Tensor Cores. Experimental, slower on RTX 4060 Ti.
+    /// Double-buffer weight loads on Tensor Cores (SM 8.0+, at least 16 slots).
+    /// Experimental, slower on RTX 4060 Ti.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_async: bool,
     /// Experimental: e4m3 projections with power-of-two block scales (compute

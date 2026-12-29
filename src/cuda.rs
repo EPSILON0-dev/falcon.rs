@@ -761,6 +761,15 @@ impl Engine {
         if fp16 && !tensor {
             return Err("FP16 projections require SM 8.0+".into());
         }
+        // Only the Tensor Core kernels read it, and unlike --cuda-fp16 it does not
+        // select them.
+        if args.cuda_async && !tensor {
+            return Err(format!(
+                "--cuda-async needs the Tensor Core kernels: compute capability 8.0+ \
+                 and at least 16 slots (this GPU: {major}.{minor}, slots: {capacity}; \
+                 generating one response uses one slot)"
+            ));
+        }
         let base = std::env::temp_dir().join(format!(
             "falcon-cuda-{}-{}",
             std::process::id(),
