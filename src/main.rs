@@ -114,25 +114,22 @@ fn benchmark(
     trace_path: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
-    if args.context_length < 84 {
-        return Err("Benchmark requires at least 84 context tokens".into());
-    }
     let width = args.batch_size as usize;
+    // Three digits are one token, so all prompts have one length.
+    let prompts: Vec<_> = (0..width)
+        .map(|i| {
+            tok.chat(&format!(
+                "Write a long story about planet {}.",
+                100 + i % 900
+            ))
+        })
+        .collect();
+    let len = prompts[0].len();
+    assert!(prompts.iter().all(|p| p.len() == len));
+    // Checked before the engine is built, so a bad position fails early.
+    let from = args.benchmark_start(len)?;
     {
         let mut engine = cuda::Engine::from_args(&model.weights, width, target, args)?;
-        // Three digits are one token, so all prompts have one length.
-        let prompts: Vec<_> = (0..width)
-            .map(|i| {
-                tok.chat(&format!(
-                    "Write a long story about planet {}.",
-                    100 + i % 900
-                ))
-            })
-            .collect();
-        let len = prompts[0].len();
-        assert!(prompts.iter().all(|p| p.len() == len));
-        // Checked before the prompt runs, so a bad position fails early.
-        let from = args.benchmark_start(len)?;
         let mut rows: Vec<_> = (0..width).map(|i| (i, 0, 0)).collect();
         // Warm both the prompt and decode paths, including device JIT.
         engine.batch(&rows, true)?;

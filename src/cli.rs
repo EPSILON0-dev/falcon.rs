@@ -159,15 +159,17 @@ impl Args {
         }
         Ok(None)
     }
-    /// First position of the 64 timed benchmark steps after a `prompt`-token prompt.
+    /// First position of the 64 timed benchmark steps after a `prompt`-token prompt:
+    /// --benchmark-position, or right after the prompt.
     pub fn benchmark_start(&self, prompt: usize) -> Result<usize, String> {
-        let Some(position) = self.benchmark_position else {
-            return Ok(prompt);
+        let (name, position) = match self.benchmark_position {
+            Some(position) => ("--benchmark-position", position as usize),
+            None => ("The benchmark's start position", prompt),
         };
-        let (position, context) = (position as usize, self.context_length as usize);
+        let context = self.context_length as usize;
         if position < prompt || position.saturating_add(64) > context {
             return Err(format!(
-                "--benchmark-position {position} is out of range: 64 steps after a {prompt}-token \
+                "{name} {position} is out of range: 64 steps after a {prompt}-token \
                  prompt need {prompt} <= P <= context length - 64 (context length {context})"
             ));
         }
@@ -244,6 +246,18 @@ mod tests {
             assert!(args.benchmark_start(20).is_err());
         }
         assert!(Args::try_parse_from(["falconrs", "--benchmark-position", "100"]).is_err());
+        // The default position has the same limits.
+        let short = |context: &str| {
+            Args::try_parse_from(["falconrs", "--benchmark", "--context-length", context])
+                .unwrap()
+                .benchmark_start(20)
+        };
+        assert_eq!(short("84"), Ok(20));
+        assert_eq!(
+            short("83").unwrap_err(),
+            "The benchmark's start position 20 is out of range: 64 steps after a 20-token \
+             prompt need 20 <= P <= context length - 64 (context length 83)"
+        );
     }
     #[test]
     fn invalid_options() {
