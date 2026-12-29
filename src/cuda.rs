@@ -338,14 +338,19 @@ impl Engine {
     }
     fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
         let mut args = args.to_vec();
-        let (name, width, tile) = if name == "gemm" {
+        let (name, width, tile) = if let Some(epilogue) = name.strip_prefix("gemm") {
             // Projection kernels fix the number of 32-column blocks by name.
             let blocks = args.remove(4);
             if self.tensor {
-                let width = (args[6] as usize * 4).next_multiple_of(128);
-                (format!("tensor{blocks}"), width, 16)
+                // A warp computes eight outputs of each of its 16 rows.
+                let width = (width * 4).next_multiple_of(128);
+                (format!("tensor{epilogue}{blocks}"), width, 16)
             } else {
-                (format!("gemm{blocks}"), width, tile)
+                (
+                    format!("gemm{epilogue}{blocks}"),
+                    width.next_multiple_of(128),
+                    tile,
+                )
             }
         } else {
             (name.to_string(), width, tile)
@@ -559,7 +564,7 @@ impl Engine {
                 let (q, d) = self.matrix($weight, $rows, $cols)?;
                 self.op(
                     "gemm",
-                    ($rows as usize).next_multiple_of(128),
+                    $rows as usize,
                     4,
                     &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows as u64],
                 )?;
@@ -578,8 +583,6 @@ impl Engine {
         let partials = z!(8 * context.div_ceil(ATTENTION_TILE) * PARTIAL_FLOATS);
         let conv = z!(896);
         let m_out = z!(512);
-        let up = z!(768);
-        let gate = z!(768);
         let down = z!(512);
         // Both GEMMs read complete activation tiles and mask their stores.
         let ma = self.alloc(
@@ -661,10 +664,13 @@ impl Engine {
             op!("norm_pack", 128, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
             self.ops.last_mut().unwrap().join = true;
-            proj!(weight("ffn_up.weight"), 768, 512, up, a, s);
-            proj!(weight("ffn_gate.weight"), 768, 512, gate, a, s);
-            op!("swiglu", 768, up, gate, a, s);
-            proj!(weight("ffn_down.weight"), 512, 768, down, a, s);
+            // One output per pair of weight rows, packed for ffn_down in the
+            // buffer that ssm_out has consumed.
+            let fused = concat_rows([weight("ffn_up.weight"), weight("ffn_gate.weight")]);
+            let (q, d) = self.matrix(&fused, 1536, 512)?;
+            let args = [q, d, a, s, 16, ma, ms, meta, 1536];
+            self.op("gemm_swiglu", 768, 4, &args)?;
+            proj!(weight("ffn_down.weight"), 512, 768, down, ma, ms);
         }
         self.prefill_end = self.ops.len();
         let logits = z!(32768);

@@ -7,6 +7,8 @@
 #endif
 #define DEVICE static __attribute__((device)) inline
 #define KERNEL extern "C" __attribute__((global))
+// For bodies shared by several kernels: a real call would cost registers.
+#define INLINE __attribute__((always_inline))
 typedef __SIZE_TYPE__ size_t;
 typedef unsigned short half;
 DEVICE unsigned reg_tid_x() {
@@ -169,10 +171,11 @@ KERNEL void embed(const int *__restrict__ meta, const char *__restrict__ q,
     do_embed(ROW, get_global_id(0), meta, q, d, x);
 }
 
-// Each aligned warp owns one complete Q8 block.
-DEVICE void store_activation(float v, int i, char *out, float *scales) {
+// Each aligned warp owns one complete Q8 block. Channel i belongs to the row of
+// the block unless the caller, whose blocks cover several rows, says otherwise.
+DEVICE void store_activation(float v, int i, char *out, float *scales, size_t row = ROW) {
 #if FP16_PROJ
-    vstore_half(v, ROW * ActivationStride + i, (half *)out);
+    vstore_half(v, row * ActivationStride + i, (half *)out);
 #else
     float peak = fabs(v);
     for (int mask = 16; mask; mask /= 2) {
@@ -182,8 +185,8 @@ DEVICE void store_activation(float v, int i, char *out, float *scales) {
     }
     float scale = peak / 127.f;
     if (!(i % 32))
-        scales[ROW * ScalesPerRow + i / 32] = scale;
-    out[ROW * ActivationStride + i] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
+        scales[row * ScalesPerRow + i / 32] = scale;
+    out[row * ActivationStride + i] = scale == 0 ? 0 : convert_char_sat(round(v / scale));
 #endif
 }
 
@@ -252,10 +255,8 @@ KERNEL void norm_pack(float *__restrict__ x, const float *__restrict__ w,
 // Each warp reads contiguous packed Q8 words across output channels.
 // Reuse each weight word across Rows streams starting at base.
 template <int Blocks, int Rows>
-DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s, float *y,
-                      int stride, int base, int count) {
-    int col = get_global_id(0);
-    float acc[Rows] = {};
+INLINE DEVICE void gemm_sums(const int *q, const float *d, const int *a, const float *s,
+                             int stride, int base, int col, float (&acc)[Rows]) {
 #pragma unroll
     for (int b = 0; b < Blocks; ++b) {
         int sum[Rows] = {};
@@ -272,6 +273,14 @@ DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s
         for (int r = 0; r < Rows; ++r)
             acc[r] += sum[r] * d[b * stride + col] * s[(base + r) * ScalesPerRow + b];
     }
+}
+
+template <int Blocks, int Rows>
+DEVICE void gemm_rows(const int *q, const float *d, const int *a, const float *s, float *y,
+                      int stride, int base, int count) {
+    int col = get_global_id(0);
+    float acc[Rows] = {};
+    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, col, acc);
 #pragma unroll
     for (int r = 0; r < Rows; ++r)
         if (r < count)
@@ -294,6 +303,34 @@ DEVICE void gemm_blocks(const int *q, const float *d, const int *a, const float 
 PROJECTION_KERNEL(gemm, 16)
 PROJECTION_KERNEL(gemm, 24)
 
+// The FFN up and gate projections, followed by swiglu. The weight rows are
+// [up | gate]. A block computes both for the same channels and packs their
+// product for the next projection, so neither needs an FP32 buffer. A warp
+// holds 32 consecutive channels of a row, one Q8 block.
+template <int Blocks, int Rows>
+DEVICE void gemm_swiglu_rows(const int *q, const float *d, const int *a, const float *s,
+                             char *out, float *scales, int stride, int base, int count) {
+    int col = get_global_id(0);
+    float up[Rows] = {}, gate[Rows] = {};
+    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, col, up);
+    gemm_sums<Blocks, Rows>(q, d, a, s, stride, base, stride / 2 + col, gate);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        if (r < count)
+            store_activation(up[r] * silu(gate[r]), col, out, scales, base + r);
+}
+
+KERNEL void gemm_swiglu16(const int *__restrict__ q, const float *__restrict__ d,
+                          const int *__restrict__ a, const float *__restrict__ s,
+                          char *__restrict__ out, float *__restrict__ scales,
+                          const int *__restrict__ meta, int stride) {
+    int base = ROW * 4, count = meta[BatchSize] - base;
+    if (count == 1)
+        gemm_swiglu_rows<16, 1>(q, d, a, s, out, scales, stride, base, count);
+    else
+        gemm_swiglu_rows<16, 4>(q, d, a, s, out, scales, stride, base, count);
+}
+
 #if TENSOR
 #if ASYNC_LOAD
 DEVICE void stage(int *dst, const int *src, int lane) {
@@ -311,17 +348,12 @@ DEVICE void stage(int *dst, const int *src, int lane) {
 // FP32 scales after each 32-element integer dot product.
 // Blocks is a constant so that the loop unrolls fully. Its loads can then
 // overlap across blocks, while the accumulation order stays the same.
+// A group of four lanes owns eight columns on two rows, eight rows apart.
+// Registers 0/1 hold the first row, 2/3 the second.
 template <int Blocks>
-DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
-                          const int *meta, int stride) {
-    // A group of four lanes owns eight columns on two rows, eight rows apart.
-    // Registers 0/1 hold the first row, 2/3 the second.
+INLINE DEVICE void tensor_sums(const int *q, const float *d, const int *a, const float *s,
+                               int stride, int row, int col, float (&acc)[4]) {
     int lane = reg_tid_x() % 32, rowInHalf = lane / 4, columnPair = lane % 4;
-    int col = get_global_id(0) / WarpSize * TileCols;
-    if (col >= stride)
-        return;
-    int row = ROW * TileRows;
-    float acc[4] = {};
 #if ASYNC_LOAD
     __attribute__((shared, aligned(16))) static int tiles[4][2][64];
     int (*buf)[64] = tiles[reg_tid_x() / 32];
@@ -366,6 +398,18 @@ DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const floa
                       s[(row + rowInHalf + i / 2 * 8) * ScalesPerRow + b];
     }
 #endif
+}
+
+template <int Blocks>
+DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const float *s, float *y,
+                          const int *meta, int stride) {
+    int lane = reg_tid_x() % 32, rowInHalf = lane / 4, columnPair = lane % 4;
+    int col = get_global_id(0) / WarpSize * TileCols;
+    if (col >= stride)
+        return;
+    int row = ROW * TileRows;
+    float acc[4] = {};
+    tensor_sums<Blocks>(q, d, a, s, stride, row, col, acc);
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         int r = row + rowInHalf + i / 2 * 8;
@@ -376,6 +420,30 @@ DEVICE void tensor_blocks(const int *q, const float *d, const int *a, const floa
 
 PROJECTION_KERNEL(tensor, 16)
 PROJECTION_KERNEL(tensor, 24)
+
+// As gemm_swiglu16: the four warps of a block cover 32 channels, one Q8 block,
+// of 16 rows. They exchange the products through shared memory, where each warp
+// then packs four rows.
+KERNEL void tensor_swiglu16(const int *__restrict__ q, const float *__restrict__ d,
+                            const int *__restrict__ a, const float *__restrict__ s,
+                            char *__restrict__ out, float *__restrict__ scales,
+                            const int *__restrict__ meta, int stride) {
+    __attribute__((shared)) static float staged[TileRows][WarpSize];
+    int warp = reg_tid_x() / 32, lane = reg_tid_x() % 32;
+    int rowInHalf = lane / 4, columnPair = lane % 4;
+    int channel = reg_cta_x() * WarpSize, row = ROW * TileRows;
+    float up[4] = {}, gate[4] = {};
+    tensor_sums<16>(q, d, a, s, stride, row, channel + warp * TileCols, up);
+    tensor_sums<16>(q, d, a, s, stride, row, stride / 2 + channel + warp * TileCols, gate);
+#pragma unroll
+    for (int i = 0; i < 4; i++)
+        staged[rowInHalf + i / 2 * 8][warp * TileCols + 2 * columnPair + i % 2] =
+            up[i] * silu(gate[i]);
+    asm volatile("bar.sync 0;" ::: "memory");
+    for (int r = warp; r < TileRows; r += 4)
+        if (row + r < meta[BatchSize])
+            store_activation(staged[r][lane], channel + lane, out, scales, row + r);
+}
 
 #endif
 #if KV_INT8
@@ -852,11 +920,6 @@ KERNEL void mamba(const int *__restrict__ meta, const float *__restrict__ input,
     store_activation((sum + xbc[i] * d[h]) * silu(input[i]), i, out, scales);
 }
 
-KERNEL void swiglu(const float *__restrict__ up, const float *__restrict__ gate,
-                   char *__restrict__ out, float *__restrict__ scales) {
-    int i = get_global_id(0), k = ROW * FfnWidth + i;
-    store_activation(up[k] * silu(gate[k]), i, out, scales);
-}
 // Four warps per stream. Equal logits select the last index.
 // Rows are 16-byte aligned, so each thread loads four neighbouring logits at once.
 // NaN never wins; a row holding only NaN selects index 0.
