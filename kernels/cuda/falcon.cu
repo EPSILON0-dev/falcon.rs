@@ -435,10 +435,16 @@ KERNEL void tensor_swiglu16(const int *__restrict__ q, const float *__restrict__
     float up[4] = {}, gate[4] = {};
     tensor_sums<16>(q, d, a, s, stride, row, channel + warp * TileCols, up);
     tensor_sums<16>(q, d, a, s, stride, row, stride / 2 + channel + warp * TileCols, gate);
+    // Only rows of the batch are staged. The condition also matters for speed: with
+    // it the driver (595) lets the block loads overlap, using 255 registers instead
+    // of 70. Without it, up to about 100 rows, this kernel was slower than separate
+    // up, gate and swiglu kernels, since the weights come from DRAM.
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-        staged[rowInHalf + i / 2 * 8][warp * TileCols + 2 * columnPair + i % 2] =
-            up[i] * silu(gate[i]);
+    for (int i = 0; i < 4; i++) {
+        int r = rowInHalf + i / 2 * 8;
+        if (row + r < meta[BatchSize])
+            staged[r][warp * TileCols + 2 * columnPair + i % 2] = up[i] * silu(gate[i]);
+    }
     asm volatile("bar.sync 0;" ::: "memory");
     for (int r = warp; r < TileRows; r += 4)
         if (row + r < meta[BatchSize])
