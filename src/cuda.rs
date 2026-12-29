@@ -407,6 +407,7 @@ impl Engine {
             let compile = std::process::Command::new("clang++")
                 .args([
                     "-O3",
+                    "-ffp-contract=off",
                     "-x",
                     "cuda",
                     "--cuda-device-only",
@@ -414,11 +415,6 @@ impl Engine {
                     "-nocudalib",
                     "-S",
                 ])
-                // Fast mode allows fused multiply-add, which changes rounding.
-                .arg(format!(
-                    "-ffp-contract={}",
-                    if half_state { "fast" } else { "off" }
-                ))
                 .arg(format!("--cuda-gpu-arch=sm_{arch}"))
                 .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
                 .arg(format!("-DTENSOR={}", u8::from(tensor)))
