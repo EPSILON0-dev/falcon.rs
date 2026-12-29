@@ -519,12 +519,31 @@ fn cuda_attention_split_buckets() -> Result<(), Box<dyn Error>> {
 }
 
 // The text of LOGITS_TEXT (paths separated by ':'), cut into `streams` pieces of
-// `len` tokens spread evenly over it.
+// `len` tokens spread evenly over it. With LOGITS_PER_FILE, stream i is the start
+// of file i instead, so the kinds of text stay apart.
 fn logit_streams(tok: &tokenizer::Tokenizer, streams: usize, len: usize) -> Vec<Vec<usize>> {
-    let mut ids = Vec::new();
-    for path in env::var("LOGITS_TEXT").unwrap().split(':') {
-        tok.encode(&fs::read_to_string(path).unwrap(), &mut ids);
+    let text = env::var("LOGITS_TEXT").unwrap();
+    let encode = |paths: &str| {
+        let mut ids = Vec::new();
+        for path in paths.split(':') {
+            tok.encode(&fs::read_to_string(path).unwrap(), &mut ids);
+        }
+        ids
+    };
+    if env::var("LOGITS_PER_FILE").is_ok() {
+        let paths: Vec<_> = text.split(':').collect();
+        assert!(paths.len() >= streams, "only {} files", paths.len());
+        return paths[..streams]
+            .iter()
+            .map(|path| {
+                let mut ids = encode(path);
+                assert!(ids.len() >= len, "{path} has only {} tokens", ids.len());
+                ids.truncate(len);
+                ids
+            })
+            .collect();
     }
+    let ids = encode(&text);
     let step = ids.len() / streams;
     assert!(step >= len, "text has only {} tokens", ids.len());
     (0..streams)
@@ -622,33 +641,233 @@ impl Difference {
         self.top1 += usize::from(pa.1 == pb.1);
         self.rows += 1;
     }
+
+    fn merge(&mut self, other: &Difference) {
+        if other.rows == 0 {
+            return;
+        }
+        self.min_cosine = if self.rows == 0 {
+            other.min_cosine
+        } else {
+            self.min_cosine.min(other.min_cosine)
+        };
+        self.max_abs = self.max_abs.max(other.max_abs);
+        self.cosine += other.cosine;
+        self.abs += other.abs;
+        self.kl += other.kl;
+        self.top1 += other.top1;
+        self.rows += other.rows;
+    }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    env::var(name).map_or(default, |v| v.parse().unwrap())
+}
+
+// Position ranges of the report of logit_quality.
+const RANGES: [usize; 5] = [0, 512, 2048, 4096, 8192];
+// Positions of one block of the standard error: neighbours are correlated.
+const BLOCK: usize = 128;
+
+// The comparison of one position of one stream.
+struct Sample {
+    pos: usize,
+    stream: usize,
+    nll: Vec<Option<f64>>,
+    // By reference * configs + config.
+    differences: Vec<Difference>,
+}
+
+// Mean of a - b over the NLL pairs and its standard error, with whole groups of
+// neighbouring positions as the independent units.
+fn paired(samples: &[&Sample], a: usize, b: usize, group: impl Fn(&Sample) -> usize) -> (f64, f64) {
+    let mut groups = std::collections::BTreeMap::new();
+    for s in samples {
+        let sum = groups.entry(group(s)).or_insert((0f64, 0usize));
+        sum.0 += s.nll[a].unwrap() - s.nll[b].unwrap();
+        sum.1 += 1;
+    }
+    let total = groups.values().map(|g| g.0).sum::<f64>();
+    let mean = total / samples.len() as f64;
+    let k = groups.len() as f64;
+    let spread: f64 = groups
+        .values()
+        .map(|g| (g.0 - mean * g.1 as f64).powi(2))
+        .sum();
+    let error = (spread * k / (k - 1.)).sqrt() / samples.len() as f64;
+    (mean, error)
+}
+
+fn report(label: &str, samples: &[&Sample], names: &[String], refs: usize) {
+    let n = names.len();
+    println!("== {label}");
+    for (c, name) in names.iter().enumerate() {
+        let (sum, count) = samples
+            .iter()
+            .filter_map(|s| s.nll[c])
+            .fold((0f64, 0usize), |(sum, count), v| (sum + v, count + 1));
+        if count > 0 {
+            println!(
+                "next-token perplexity {name:14} {:.4} (NLL {:.4}, {count} positions)",
+                (sum / count as f64).exp(),
+                sum / count as f64
+            );
+        }
+    }
+    for r in 0..refs {
+        for c in 0..n {
+            let mut d = Difference::default();
+            for s in samples {
+                d.merge(&s.differences[r * n + c]);
+            }
+            if d.rows == 0 {
+                continue;
+            }
+            let rows = d.rows as f64;
+            println!(
+                "{:14} vs {:6} cos mean {:.6} min {:.4} top1 {:6.2}% |diff| mean {:.4} max {:7.3} KL {:.5} ({} rows)",
+                names[c],
+                names[r],
+                d.cosine / rows,
+                d.min_cosine,
+                100. * d.top1 as f64 / rows,
+                d.abs / rows,
+                d.max_abs,
+                d.kl / rows,
+                d.rows
+            );
+        }
+    }
+    // LOGITS_PAIRS: "a:b,..." by name; NLL(a) - NLL(b) with standard errors.
+    let pairs = env::var("LOGITS_PAIRS").unwrap_or_default();
+    for pair in pairs.split(',').filter(|p| !p.is_empty()) {
+        let (a, b) = pair.split_once(':').unwrap();
+        let index = |x: &str| names.iter().position(|name| name == x).unwrap();
+        let (i, j) = (index(a), index(b));
+        let (mean, blocks) = paired(samples, i, j, |s| (s.stream << 32) | (s.pos / BLOCK));
+        let (_, streams) = paired(samples, i, j, |s| s.stream);
+        println!(
+            "NLL {a} - {b}: {mean:+.5} SE {blocks:.5} (blocks of {BLOCK}) {streams:.5} (streams)"
+        );
+    }
+}
+
+// Greedy continuation of a long chat prompt, the same for every engine. Prints
+// where each one first leaves the first engine, and the texts from there.
+fn generate(
+    tok: &tokenizer::Tokenizer,
+    tokens: &[String],
+    ids: &[Vec<usize>],
+    names: &[String],
+    engines: &mut [cuda::Engine],
+    count: usize,
+) {
+    for stream in env::var("LOGITS_GENERATE_STREAMS")
+        .unwrap_or_else(|_| "0".into())
+        .split(',')
+        .map(|v| v.parse::<usize>().unwrap())
+    {
+        let mut prompt = vec![227];
+        tok.encode("user\n", &mut prompt);
+        prompt.extend(&ids[stream][..env_usize("LOGITS_PROMPT", 4000)]);
+        tok.encode("\n\nSummarize the text above.", &mut prompt);
+        prompt.push(228);
+        tok.encode("\n", &mut prompt);
+        prompt.push(227);
+        tok.encode("assistant\n", &mut prompt);
+        let outputs: Vec<Vec<usize>> = engines
+            .iter_mut()
+            .map(|engine| {
+                let mut id = 0;
+                for (pos, &token) in prompt.iter().enumerate() {
+                    let sample = pos + 1 == prompt.len();
+                    id = engine.batch(&[(0, pos, token)], sample).unwrap()[0] as usize;
+                }
+                let mut out = vec![id];
+                for pos in prompt.len()..prompt.len() + count - 1 {
+                    id = engine.batch(&[(0, pos, id)], true).unwrap()[0] as usize;
+                    out.push(id);
+                }
+                out
+            })
+            .collect();
+        let text = |ids: &[usize]| {
+            let bytes: Vec<u8> = ids.iter().flat_map(|&i| tok.decode(&tokens[i])).collect();
+            format!("{:?}", String::from_utf8_lossy(&bytes))
+        };
+        println!("== stream {stream}, prompt of {} tokens", prompt.len());
+        for (c, out) in outputs.iter().enumerate().skip(1) {
+            let same = out
+                .iter()
+                .zip(&outputs[0])
+                .take_while(|(a, b)| a == b)
+                .count();
+            println!(
+                "{} vs {}: {same} of {count} tokens equal before the first difference",
+                names[c], names[0]
+            );
+            let end = count.min(same + 40);
+            println!(
+                "  common end: {}",
+                text(&out[same.saturating_sub(20)..same])
+            );
+            println!("  {}: {}", names[0], text(&outputs[0][same..end]));
+            println!("  {}: {}", names[c], text(&out[same..end]));
+        }
+        for (name, out) in names.iter().zip(&outputs) {
+            println!("{name} start: {}", text(&out[..count.min(60)]));
+            println!("{name} end: {}", text(&out[count.saturating_sub(40)..]));
+        }
+    }
 }
 
 /// Teacher-forced logits of several engines on the same text, compared with the
 /// first LOGITS_REFS of them. LOGITS_CONFIGS: "name=options;...". LOGITS_CPU:
 /// "name=file;..." of cpu_logits, compared on the positions they hold.
+/// LOGITS_STREAMS, LOGITS_POSITIONS and LOGITS_CONTEXT set the size of the run,
+/// LOGITS_STRIDE compares only every n-th position (all of them still run),
+/// LOGITS_SPLIT=n also reports streams below n and from n on separately, and
+/// LOGITS_GENERATE=n replaces the comparison by n greedy tokens.
 #[test]
 #[ignore = "CUDA logit comparison; set LOGITS_CONFIGS and LOGITS_TEXT"]
 fn logit_quality() {
     let model = gguf::load(&fs::read(model_path().unwrap()).unwrap()).unwrap();
     let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
-    let ids = logit_streams(&tok, STREAMS, POSITIONS + 1);
+    let streams = env_usize("LOGITS_STREAMS", STREAMS);
+    let positions = env_usize("LOGITS_POSITIONS", POSITIONS);
+    let context = env_usize("LOGITS_CONTEXT", positions.max(POSITIONS)).to_string();
+    let stride = env_usize("LOGITS_STRIDE", 1);
+    let split = env_usize("LOGITS_SPLIT", 0);
+    let ids = logit_streams(&tok, streams, positions + 1);
     let mut names = Vec::new();
     let mut engines = Vec::new();
     for config in env::var("LOGITS_CONFIGS").unwrap().split(';') {
         let (name, options) = config.split_once('=').unwrap();
         let args = cli::Args::try_parse_from(
-            ["falconrs", "--runtime", "cuda", "--context-length", "512"]
-                .into_iter()
-                .chain(options.split_whitespace()),
+            [
+                "falconrs",
+                "--runtime",
+                "cuda",
+                "--context-length",
+                &context,
+            ]
+            .into_iter()
+            .chain(options.split_whitespace()),
         )
         .unwrap();
         names.push(name.to_string());
-        engines.push(cuda::Engine::from_args(&model.weights, STREAMS, 0, &args).unwrap());
+        engines.push(cuda::Engine::from_args(&model.weights, streams, 0, &args).unwrap());
+    }
+    let count = env_usize("LOGITS_GENERATE", 0);
+    if count > 0 {
+        generate(&tok, &model.tokens, &ids, &names, &mut engines, count);
+        return;
     }
     let files = env::var("LOGITS_CPU").unwrap_or_default();
     let mut cpu_files = Vec::new();
     for file in files.split(';').filter(|f| !f.is_empty()) {
+        // The files hold the streams of the default size.
+        assert_eq!((streams, positions), (STREAMS, POSITIONS));
         let (name, path) = file.split_once('=').unwrap();
         names.push(name.to_string());
         let values: Vec<f32> = fs::read(path)
@@ -660,95 +879,122 @@ fn logit_quality() {
             .collect();
         cpu_files.push(values);
     }
-    let refs: usize = env::var("LOGITS_REFS").map_or(1, |v| v.parse().unwrap());
+    let refs = env_usize("LOGITS_REFS", 1);
     let n = names.len();
-    // Over all positions, and over the positions the CPU files hold.
-    let mut all = vec![[Difference::default(), Difference::default()]; refs * n];
-    let mut nll = vec![[(0f64, 0usize); 2]; n];
     let vocab = 32768;
-    for pos in 0..POSITIONS {
-        let rows: Vec<_> = (0..STREAMS).map(|i| (i, pos, ids[i][pos])).collect();
-        let logits: Vec<Vec<f32>> = engines
-            .iter_mut()
-            .map(|e| {
-                e.batch(&rows, true).unwrap();
-                e.logits(STREAMS).unwrap()
-            })
-            .collect();
-        for row in 0..STREAMS {
-            let on_cpu = !cpu_files.is_empty() && row < CPU_STREAMS && pos < CPU_POSITIONS;
-            let of = |c: usize| -> Option<&[f32]> {
-                if c < logits.len() {
-                    Some(&logits[c][row * vocab..(row + 1) * vocab])
-                } else {
-                    let at = (row * CPU_POSITIONS + pos) * vocab;
-                    on_cpu.then(|| &cpu_files[c - logits.len()][at..at + vocab])
-                }
-            };
-            let probs: Vec<_> = (0..n).map(|c| of(c).map(log_softmax)).collect();
-            let next = ids[row][pos + 1];
+    let compare = |pos: usize, row: usize, logits: &[Vec<f32>]| -> Sample {
+        let on_cpu = !cpu_files.is_empty() && row < CPU_STREAMS && pos < CPU_POSITIONS;
+        let of = |c: usize| -> Option<&[f32]> {
+            if c < logits.len() {
+                Some(&logits[c][row * vocab..(row + 1) * vocab])
+            } else {
+                let at = (row * CPU_POSITIONS + pos) * vocab;
+                on_cpu.then(|| &cpu_files[c - logits.len()][at..at + vocab])
+            }
+        };
+        let probs: Vec<_> = (0..n).map(|c| of(c).map(log_softmax)).collect();
+        let next = ids[row][pos + 1];
+        let mut differences = vec![Difference::default(); refs * n];
+        for r in 0..refs {
             for c in 0..n {
                 let Some(p) = &probs[c] else { continue };
-                // The second set holds the positions of the CPU files.
-                for (set, sum) in nll[c].iter_mut().enumerate() {
-                    if set == 0 || on_cpu {
-                        sum.0 -= p.0[next];
-                        sum.1 += 1;
-                    }
+                if r != c {
+                    let (a, b) = (of(r).unwrap(), of(c).unwrap());
+                    differences[r * n + c].add(a, b, probs[r].as_ref().unwrap(), p);
                 }
-                for r in 0..refs {
-                    if r != c {
-                        let (a, b) = (of(r).unwrap(), of(c).unwrap());
-                        let pa = probs[r].as_ref().unwrap();
-                        for (set, difference) in all[r * n + c].iter_mut().enumerate() {
-                            if set == 0 || on_cpu {
-                                difference.add(a, b, pa, p);
-                            }
-                        }
-                    }
+            }
+        }
+        Sample {
+            pos,
+            stream: row,
+            nll: probs
+                .iter()
+                .map(|p| p.as_ref().map(|p| -p.0[next]))
+                .collect(),
+            differences,
+        }
+    };
+    // The GPU steps run here, a few at a time; the comparison of their logits
+    // is spread over the CPU threads.
+    let threads = std::thread::available_parallelism().map_or(1, |t| t.get());
+    let mut samples: Vec<Sample> = Vec::new();
+    let mut pending: Vec<(usize, Vec<Vec<f32>>)> = Vec::new();
+    for pos in 0..positions {
+        let rows: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, pos, s[pos]))
+            .collect();
+        let sampled = pos % stride == 0;
+        let logits: Vec<Vec<f32>> = engines
+            .iter_mut()
+            .filter_map(|e| {
+                e.batch(&rows, true).unwrap();
+                sampled.then(|| e.logits(streams).unwrap())
+            })
+            .collect();
+        if sampled {
+            pending.push((pos, logits));
+        }
+        if pending.len() == 16 || pos + 1 == positions {
+            let items: Vec<_> = pending
+                .iter()
+                .flat_map(|(pos, logits)| (0..streams).map(move |row| (*pos, row, logits)))
+                .collect();
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = items
+                    .chunks(items.len().div_ceil(threads).max(1))
+                    .map(|items| {
+                        let compare = &compare;
+                        scope.spawn(move || {
+                            items
+                                .iter()
+                                .map(|&(pos, row, logits)| compare(pos, row, logits))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    samples.extend(worker.join().unwrap());
                 }
+            });
+            pending.clear();
+        }
+    }
+    let select = |keep: &dyn Fn(&Sample) -> bool| -> Vec<&Sample> {
+        samples.iter().filter(|s| keep(s)).collect()
+    };
+    let mut groups = vec![("", 0, streams)];
+    if split > 0 && split < streams {
+        groups.push((", first streams", 0, split));
+        groups.push((", other streams", split, streams));
+    }
+    for (group, from, to) in groups {
+        let of_group = |s: &Sample| s.stream >= from && s.stream < to;
+        report(
+            &format!("all positions{group}"),
+            &select(&of_group),
+            &names,
+            refs,
+        );
+        if positions > RANGES[1] {
+            for range in RANGES.windows(2).filter(|r| r[0] < positions) {
+                let (low, high) = (range[0], range[1].min(positions));
+                report(
+                    &format!("positions {low}-{high}{group}"),
+                    &select(&|s| of_group(s) && s.pos >= low && s.pos < high),
+                    &names,
+                    refs,
+                );
             }
         }
     }
-    for (set, label) in ["all positions", "positions of the CPU files"]
-        .iter()
-        .enumerate()
-    {
-        if set == 1 && cpu_files.is_empty() {
-            break;
-        }
-        println!("== {label}");
-        for c in 0..n {
-            let (sum, count) = nll[c][set];
-            if count > 0 {
-                println!(
-                    "next-token perplexity {:14} {:.4} (NLL {:.4}, {count} positions)",
-                    names[c],
-                    (sum / count as f64).exp(),
-                    sum / count as f64
-                );
-            }
-        }
-        for r in 0..refs {
-            for c in 0..n {
-                let d = &all[r * n + c][set];
-                if d.rows == 0 {
-                    continue;
-                }
-                let rows = d.rows as f64;
-                println!(
-                    "{:14} vs {:6} cos mean {:.6} min {:.4} top1 {:6.2}% |diff| mean {:.4} max {:7.3} KL {:.5} ({} rows)",
-                    names[c],
-                    names[r],
-                    d.cosine / rows,
-                    d.min_cosine,
-                    100. * d.top1 as f64 / rows,
-                    d.abs / rows,
-                    d.max_abs,
-                    d.kl / rows,
-                    d.rows
-                );
-            }
-        }
+    if !cpu_files.is_empty() {
+        report(
+            "positions of the CPU files",
+            &select(&|s| s.stream < CPU_STREAMS && s.pos < CPU_POSITIONS),
+            &names,
+            refs,
+        );
     }
 }
