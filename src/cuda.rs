@@ -16,6 +16,7 @@ type Ctx = *mut c_void;
 type Module = *mut c_void;
 type Function = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
+const OUT_OF_MEMORY: CuResult = 2;
 
 struct Driver {
     event_create: unsafe extern "C" fn(*mut Ctx, u32) -> CuResult,
@@ -280,7 +281,15 @@ impl Engine {
     fn alloc(&mut self, bytes: usize, data: Option<*const c_void>) -> Result<DevicePtr> {
         let mut p = 0;
         unsafe {
-            check((self.driver.alloc)(&mut p, bytes), "allocation")?;
+            let code = (self.driver.alloc)(&mut p, bytes);
+            if code == OUT_OF_MEMORY {
+                return Err(format!(
+                    "Not enough GPU memory for {} slots of {} tokens; \
+                     lower --batch-size or --context-length",
+                    self.capacity, self.context_len
+                ));
+            }
+            check(code, "allocation")?;
             self.allocations.push(p);
             if let Some(data) = data {
                 check((self.driver.copy_in)(p, data, bytes), "upload")?;
@@ -711,7 +720,7 @@ impl Engine {
         steps: usize,
     ) -> Result<Vec<i32>> {
         let mut meta = Vec::with_capacity(rows.len() * 5);
-        let mut seen = [false; 256];
+        let mut seen = vec![false; self.capacity];
         for &(slot, pos, id) in rows {
             if slot >= self.capacity
                 || pos.saturating_add(steps) > self.context_len

@@ -29,13 +29,14 @@ The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cp
 ./target/release/falconrs --turbo --server
 ```
 
-Turbo enables parallel normalization, INT8 recurrent state and CUDA Graphs with overlapping attention and Mamba branches. It defaults to 256 slots with 2,048 tokens each. For longer conversations, trade concurrency for context:
+Turbo enables parallel normalization, INT8 recurrent state and CUDA Graphs with overlapping attention and Mamba branches. It defaults to 256 slots with 2,048 tokens each and takes up to 1,024. For longer conversations, trade concurrency for context:
 
 ```sh
 ./target/release/falconrs --turbo --server --batch-size 64 --context-length 8192
+./target/release/falconrs --turbo --server --batch-size 1024 --context-length 1024
 ```
 
-Each slot's budget includes the prompt and generated tokens. Both limits affect VRAM use. INT8 recurrent state can change predictions independently of the KV cache format.
+Each slot's budget includes the prompt and generated tokens. Both limits affect VRAM use. Turbo needs about 12 KiB per slot and context position, plus 2 MiB per slot; the engine reports when a configuration does not fit. INT8 recurrent state can change predictions independently of the KV cache format.
 
 Send a streaming chat request from another terminal:
 

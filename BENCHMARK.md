@@ -24,6 +24,8 @@ CUDA flags and the decode benchmark require CUDA. One-shot prompts use one slot.
 The server and benchmark default to 64 slots at 8192 tokens per slot
 (2048 with the context-2k build feature). Turbo defaults to 256 slots at
 2048 tokens. Both limits are independently adjustable and affect VRAM usage.
+CUDA accepts up to 1024 slots; on a 16 GB card 1024 slots fit at 1024 tokens
+each, but not at 2048.
 
 `--benchmark-position P` runs the 64 timed steps at positions P..P+63
 instead of right after the prompt, to measure decode speed with a long

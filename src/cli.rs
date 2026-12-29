@@ -1,4 +1,4 @@
-use crate::{BATCH, CONTEXT, cuda};
+use crate::{BATCH, CONTEXT, MAX_BATCH, cuda};
 use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -59,8 +59,8 @@ pub struct Args {
     pub server_ip: String,
     #[arg(long, help_heading="HTTP server", value_parser=clap::value_parser!(u16).range(1..), help="HTTP port [default: 8080]")]
     server_port: Option<u16>,
-    /// Maximum simultaneous streams (CUDA 1–256, CPU 1–64).
-    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","256"), default_value_t=BATCH as u16, value_parser=clap::value_parser!(u16).range(1..=256))]
+    /// Maximum simultaneous streams (CUDA 1–1024, CPU 1–64).
+    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","256"), default_value_t=BATCH as u16, value_parser=clap::value_parser!(u16).range(1..=MAX_BATCH as i64))]
     pub batch_size: u16,
     /// Measure CUDA decode throughput over 64 steps after a 20-token prompt.
     #[arg(long, help_heading="Benchmark", conflicts_with_all=["server","prompt","device_list"])]
@@ -201,6 +201,8 @@ mod tests {
         ])
         .unwrap();
         assert!(args.select().unwrap().is_none());
+        let large = Args::try_parse_from(["falconrs", "--cpu", "--batch-size", "1024"]).unwrap();
+        assert!(large.select().is_err());
         assert_eq!(args.kv_cache_format, Some(Format::Int8));
         assert_eq!(
             (args.batch_size, args.context_length, args.port().unwrap()),
@@ -239,7 +241,7 @@ mod tests {
     fn invalid_options() {
         for (flag, value) in [
             ("--batch-size", "0"),
-            ("--batch-size", "257"),
+            ("--batch-size", "1025"),
             ("--context-length", "0"),
             ("--context-length", "8193"),
             ("--server-port", "65536"),

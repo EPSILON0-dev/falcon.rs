@@ -81,6 +81,67 @@ fn cuda_full_batch_and_slot_reuse() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Batches above 256 rows, up to the slot limit, predict the same tokens as a
+/// small batch. Positions cross an attention tile, and rows use other slots.
+#[test]
+#[ignore = "requires local GGUF, CUDA and enough GPU memory for 1024 slots"]
+fn cuda_large_batch() -> Result<(), Box<dyn Error>> {
+    const SLOTS: usize = crate::MAX_BATCH;
+    const KINDS: usize = 7;
+    const LEN: usize = 132;
+    const CHUNK: usize = 4;
+    let model = gguf::load(&fs::read(model_path()?)?)?;
+    let tok = tokenizer::Tokenizer::new(&model.tokens, &model.merges);
+    let args = cli::Args::try_parse_from([
+        "falconrs",
+        "--runtime",
+        "cuda",
+        "--turbo",
+        "--context-length",
+        "140",
+    ])?;
+    let ids: Vec<_> = (0..KINDS)
+        .map(|k| generated_ids(&tok, 300 + k as u64, LEN))
+        .collect();
+    let mut engine = cuda::Engine::from_args(&model.weights, SLOTS, 0, &args)?;
+    // Row r holds sequence r % KINDS in a slot counted from the top.
+    let rows = |width: usize, pos: usize| -> Vec<_> {
+        (0..width)
+            .map(|r| (SLOTS - 1 - r, pos, ids[r % KINDS][pos]))
+            .collect()
+    };
+    let mut run = |width: usize| -> Result<Vec<Vec<i32>>, String> {
+        let mut out = Vec::new();
+        for pos in 0..LEN {
+            out.push(engine.batch(&rows(width, pos), true)?);
+        }
+        // Generated tokens are fed back on the GPU.
+        let next: Vec<_> = (0..width)
+            .map(|r| (SLOTS - 1 - r, LEN, out[LEN - 1][r] as usize))
+            .collect();
+        out.extend(
+            engine
+                .decode_chunk(&next, CHUNK)?
+                .chunks(width)
+                .map(<[i32]>::to_vec),
+        );
+        Ok(out)
+    };
+    let expected = run(KINDS)?;
+    for width in [257, 600, SLOTS] {
+        for (step, tokens) in run(width)?.iter().enumerate() {
+            for (r, &token) in tokens.iter().enumerate() {
+                assert_eq!(
+                    token,
+                    expected[step][r % KINDS],
+                    "width {width}, step {step}, row {r}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "CUDA teacher-forced comparison; set TRACE to the output path"]
 fn state_precision_trace() {

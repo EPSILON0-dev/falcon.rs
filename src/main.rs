@@ -13,6 +13,8 @@ const CONTEXT: usize = if cfg!(feature = "context-2k") {
     8192
 };
 const BATCH: usize = 64;
+// Most CUDA slots. Memory usually runs out first.
+const MAX_BATCH: usize = 1024;
 const MAX_NEW: usize = 128;
 
 fn model_path() -> io::Result<PathBuf> {
@@ -118,8 +120,14 @@ fn benchmark(
     let width = args.batch_size as usize;
     {
         let mut engine = cuda::Engine::from_args(&model.weights, width, target, args)?;
+        // Three digits are one token, so all prompts have one length.
         let prompts: Vec<_> = (0..width)
-            .map(|i| tok.chat(&format!("Write a long story about planet {}.", 100 + i)))
+            .map(|i| {
+                tok.chat(&format!(
+                    "Write a long story about planet {}.",
+                    100 + i % 900
+                ))
+            })
             .collect();
         let len = prompts[0].len();
         assert!(prompts.iter().all(|p| p.len() == len));
