@@ -10,12 +10,22 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     error::Error,
+    io,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::{mpsc, oneshot},
+};
 use tokio_stream::wrappers::ReceiverStream;
 
 const MODEL: &str = "falcon-h1-tiny-90m";
+const GPU_FAILED: &str = "The GPU failed; restart the server";
 type Events = mpsc::Sender<Result<Event, Infallible>>;
 struct Job {
     path: String,
@@ -31,13 +41,37 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+fn gpu_failed() -> Response {
+    error(StatusCode::SERVICE_UNAVAILABLE, GPU_FAILED)
+}
+
+#[derive(Clone)]
+struct App {
+    queue: mpsc::Sender<Job>,
+    // Set once the GPU engine has stopped for good.
+    failed: Arc<AtomicBool>,
+}
+
+async fn health(State(app): State<App>) -> Response {
+    if app.failed.load(Ordering::Relaxed) {
+        return gpu_failed();
+    }
+    Json(json!({"status":"ok"})).into_response()
+}
+
 async fn submit(
-    State(queue): State<mpsc::Sender<Job>>,
+    State(app): State<App>,
     OriginalUri(uri): OriginalUri,
     Json(body): Json<Value>,
 ) -> Response {
+    // A job that passes this check just before the failure is still answered:
+    // the inference loop refuses everything left in the queue.
+    if app.failed.load(Ordering::Relaxed) {
+        return gpu_failed();
+    }
     let (reply, rx) = oneshot::channel();
-    if queue
+    if app
+        .queue
         .try_send(Job {
             path: uri.path().into(),
             body,
@@ -111,6 +145,13 @@ fn event(tx: &Events, data: String) -> bool {
     tx.try_send(Ok(Event::default().data(data))).is_ok()
 }
 
+// A sampled token waiting to be sent. A stop token is not part of the text and
+// is None; end is the finish reason of a sequence's last one.
+struct Output {
+    token: Option<usize>,
+    end: Option<&'static str>,
+}
+
 struct Sequence<'a> {
     ids: Vec<usize>,
     pos: usize,
@@ -125,6 +166,7 @@ struct Sequence<'a> {
     reply: Option<oneshot::Sender<Response>>,
     text: String,
     pending: Vec<u8>,
+    output: Option<Output>,
 }
 
 impl<'a> Sequence<'a> {
@@ -163,6 +205,7 @@ impl<'a> Sequence<'a> {
             reply: Some(reply),
             text: String::new(),
             pending: vec![],
+            output: None,
         };
         if stream {
             let (tx, rx) = mpsc::channel(limit + 4);
@@ -202,27 +245,57 @@ impl<'a> Sequence<'a> {
         self.pos + 1 == self.ids.len()
     }
 
-    // Returns true when the scheduler can recycle this slot.
-    fn advance(&mut self, id: usize, model: &Model, tok: &Tokenizer) -> bool {
+    // What the next step depends on. Returns true when the sequence has ended
+    // and its slot can be recycled; emit sends the token later.
+    fn advance(&mut self, id: usize) -> bool {
         self.pos += 1;
         if self.pos < self.ids.len() {
             return false;
         }
-        let (chat, native) = (self.chat, self.native);
-        let stream = self.events.is_some();
-        let count = self.ids.len() - self.generated;
-        let mut reason = "length";
-        let stop = matches!(id, 11 | 16 | 228);
-        if stop {
-            reason = "stop";
+        let output = if matches!(id, 11 | 16 | 228) {
+            Output {
+                token: None,
+                end: Some("stop"),
+            }
         } else {
             self.generated += 1;
             self.ids.push(id);
+            Output {
+                token: Some(id),
+                end: (self.generated == self.limit).then_some("length"),
+            }
+        };
+        let ended = output.end.is_some();
+        self.output = Some(output);
+        ended
+    }
+
+    // Ends a request the engine can no longer compute. A stream has its status
+    // already, so it gets an error event instead of a finish reason.
+    fn fail(mut self) {
+        if let Some(tx) = &self.events {
+            let error = json!({"error":{"message":GPU_FAILED,"code":503}});
+            event(tx, error.to_string());
+        } else if let Some(reply) = self.reply.take() {
+            let _ = reply.send(gpu_failed());
+        }
+    }
+
+    // Sends the waiting token. Returns false if the client no longer takes it.
+    fn emit(&mut self, model: &Model, tok: &Tokenizer) -> bool {
+        let Some(Output { token, end }) = self.output.take() else {
+            return true;
+        };
+        let (chat, native) = (self.chat, self.native);
+        let stream = self.events.is_some();
+        let count = self.ids.len() - self.generated;
+        if let Some(id) = token {
             self.pending.extend(tok.decode(&model.tokens[id]));
-            if self.generated < self.limit
+            // Wait for the rest of a split character.
+            if end.is_none()
                 && std::str::from_utf8(&self.pending).is_err_and(|e| e.error_len().is_none())
             {
-                return false;
+                return true;
             }
         }
         let piece = String::from_utf8_lossy(&self.pending);
@@ -236,7 +309,7 @@ impl<'a> Sequence<'a> {
                     self.envelope(json!({"index":0,"text":piece,"finish_reason":null}))
                 };
                 if !event(tx, chunk.to_string()) {
-                    return true;
+                    return false;
                 }
             } else {
                 self.text.push_str(&piece);
@@ -244,9 +317,9 @@ impl<'a> Sequence<'a> {
         }
         self.pending.clear();
 
-        if !stop && self.generated < self.limit {
-            return false;
-        }
+        let Some(reason) = end else {
+            return true;
+        };
         let generated = self.generated;
         let text = &self.text;
         let mut result = if native {
@@ -279,6 +352,35 @@ impl<'a> Sequence<'a> {
         true
     }
 }
+
+// Send the tokens of the last step: those of ended sequences, then the rest.
+fn emit_all(
+    slots: &mut [Option<Sequence>],
+    ended: &mut Vec<Sequence>,
+    model: &Model,
+    tok: &Tokenizer,
+) {
+    for mut seq in ended.drain(..) {
+        seq.emit(model, tok);
+    }
+    for slot in slots {
+        if slot.as_mut().is_some_and(|seq| !seq.emit(model, tok)) {
+            *slot = None;
+        }
+    }
+}
+
+// TcpListener::bind, but with a longer accept queue than its 128: the kernel drops
+// the connections that do not fit, and those clients retry about 1 s later.
+fn listen(ip: &str, port: u16, backlog: u32) -> io::Result<TcpListener> {
+    let address = SocketAddr::new(ip.parse().map_err(io::Error::other)?, port);
+    // --server-ip only takes IPv4 addresses.
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(backlog)
+}
+
 pub fn run(
     model: &Model,
     tok: &Tokenizer,
@@ -294,17 +396,20 @@ pub fn run(
         .transpose()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let (tx, mut rx) = mpsc::channel::<Job>(batch.max(128));
+    let failed = Arc::new(AtomicBool::new(false));
+    let state = App {
+        queue: tx,
+        failed: failed.clone(),
+    };
     let app=Router::new()
-        .route("/health",get(async ||Json(json!({"status":"ok"}))))
+        .route("/health",get(health))
         .route("/v1/models",get(async ||Json(json!({"object":"list","data":[{"id":MODEL,"object":"model","created":0,"owned_by":"local"}]}))))
         .route("/completion",post(submit))
         .route("/v1/completions",post(submit))
         .route("/v1/chat/completions",post(submit))
-        .layer(DefaultBodyLimit::max(256*1024)).with_state(tx);
-    let listener = runtime.block_on(tokio::net::TcpListener::bind((
-        args.server_ip.as_str(),
-        port,
-    )))?;
+        .layer(DefaultBodyLimit::max(256*1024)).with_state(state);
+    let backlog = batch.max(1024) as u32;
+    let listener = runtime.block_on(async { listen(&args.server_ip, port, backlog) })?;
     eprintln!(
         "Listening on http://{} ({batch} slots, {context} tokens each)",
         listener.local_addr()?
@@ -312,6 +417,8 @@ pub fn run(
     let server = runtime.spawn(async move { axum::serve(listener, app).await });
 
     let mut slots: Vec<Option<Sequence>> = (0..batch).map(|_| None).collect();
+    // Sequences that have left their slot with a token still to send.
+    let mut ended = Vec::new();
     loop {
         for slot in &mut slots {
             if slot.as_ref().is_some_and(Sequence::cancelled) {
@@ -319,6 +426,7 @@ pub fn run(
             }
         }
         if slots.iter().all(Option::is_none) {
+            emit_all(&mut slots, &mut ended, model, tok);
             let Some(job) = rx.blocking_recv() else {
                 break;
             };
@@ -342,8 +450,15 @@ pub fn run(
             }
         }
         let output = if let Some(engine) = &mut gpu {
-            match engine.batch(&rows, sample) {
+            // The GPU computes this step while the last one's tokens are sent.
+            let submitted = engine.submit(&rows, sample);
+            emit_all(&mut slots, &mut ended, model, tok);
+            match submitted.and_then(|_| engine.collect()) {
                 Ok(tokens) => tokens,
+                Err(err) if engine.failed() => {
+                    eprintln!("GPU failed: {err}\nRefusing all requests; restart the server");
+                    break;
+                }
                 Err(err) => {
                     eprintln!("Batch failed: {err}");
                     slots.fill_with(|| None);
@@ -351,22 +466,95 @@ pub fn run(
                 }
             }
         } else {
+            emit_all(&mut slots, &mut ended, model, tok);
             rows.iter()
-                .map(|&(i, _, id)| {
-                    let seq = slots[i].as_mut().unwrap();
-                    let sample = seq.sampling();
-                    seq.cpu.as_mut().unwrap().step(id, sample) as i32
+                .map(|&(i, _, id)| match &mut slots[i] {
+                    Some(seq) => {
+                        let sample = seq.sampling();
+                        seq.cpu.as_mut().unwrap().step(id, sample) as i32
+                    }
+                    None => 0,
                 })
                 .collect()
         };
         for ((i, _, _), id) in rows.into_iter().zip(output) {
-            if slots[i].as_mut().unwrap().advance(id as usize, model, tok) {
-                slots[i] = None;
+            // A slot is empty if its client left while the step ran.
+            if let Some(seq) = &mut slots[i]
+                && seq.advance(id as usize)
+            {
+                ended.extend(slots[i].take());
             }
+        }
+    }
+    // The engine is not called again. The process stays up for /health, and the
+    // requests that were running, queued or about to be queued get an error.
+    if gpu.as_ref().is_some_and(crate::cuda::Engine::failed) {
+        failed.store(true, Ordering::Relaxed);
+        slots.into_iter().flatten().for_each(Sequence::fail);
+        while let Some(job) = rx.blocking_recv() {
+            let _ = job.reply.send(gpu_failed());
         }
     }
     runtime.block_on(server)??;
     Ok(())
+}
+
+// A running request as the inference loop holds it, without a model.
+#[cfg(test)]
+fn running(events: Option<Events>, reply: Option<oneshot::Sender<Response>>) -> Sequence<'static> {
+    Sequence {
+        ids: vec![0],
+        pos: 0,
+        limit: 1,
+        generated: 0,
+        cpu: None,
+        chat: false,
+        native: false,
+        request_id: String::new(),
+        created: 0,
+        events,
+        reply,
+        text: String::new(),
+        pending: vec![],
+        output: None,
+    }
+}
+
+#[test]
+fn gpu_failure() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (queue, mut jobs) = mpsc::channel(1);
+    let app = App {
+        queue,
+        failed: Arc::new(AtomicBool::new(false)),
+    };
+    let status = |response: Response| response.status();
+    assert_eq!(
+        status(runtime.block_on(health(State(app.clone())))),
+        StatusCode::OK
+    );
+    app.failed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        status(runtime.block_on(health(State(app.clone())))),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Refused without being queued.
+    let uri = OriginalUri("/completion".parse().unwrap());
+    let refused = runtime.block_on(submit(State(app), uri, Json(json!({}))));
+    assert_eq!(status(refused), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(jobs.try_recv().is_err());
+
+    // Running requests: a status for a waiting one, an error event in a stream.
+    let (reply, mut response) = oneshot::channel();
+    running(None, Some(reply)).fail();
+    assert_eq!(
+        status(response.try_recv().unwrap()),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (events, mut stream) = mpsc::channel(1);
+    running(Some(events), None).fail();
+    assert!(stream.try_recv().is_ok());
+    assert!(stream.try_recv().is_err());
 }
 
 #[test]

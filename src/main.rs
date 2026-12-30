@@ -13,6 +13,8 @@ const CONTEXT: usize = if cfg!(feature = "context-2k") {
     8192
 };
 const BATCH: usize = 64;
+// Most CUDA slots. Memory usually runs out first.
+const MAX_BATCH: usize = 1024;
 const MAX_NEW: usize = 128;
 
 fn model_path() -> io::Result<PathBuf> {
@@ -112,20 +114,41 @@ fn benchmark(
     trace_path: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn Error>> {
     use std::time::Instant;
-    if args.context_length < 84 {
-        return Err("Benchmark requires at least 84 context tokens".into());
-    }
     let width = args.batch_size as usize;
+    // Three digits are one token, so all prompts have one length.
+    let prompts: Vec<_> = (0..width)
+        .map(|i| {
+            tok.chat(&format!(
+                "Write a long story about planet {}.",
+                100 + i % 900
+            ))
+        })
+        .collect();
+    let len = prompts[0].len();
+    assert!(prompts.iter().all(|p| p.len() == len));
+    // Checked before the engine is built, so a bad position fails early.
+    let from = args.benchmark_start(len)?;
     {
         let mut engine = cuda::Engine::from_args(&model.weights, width, target, args)?;
-        let prompts: Vec<_> = (0..width)
-            .map(|i| tok.chat(&format!("Write a long story about planet {}.", 100 + i)))
-            .collect();
-        let len = prompts[0].len();
-        assert!(prompts.iter().all(|p| p.len() == len));
         let mut rows: Vec<_> = (0..width).map(|i| (i, 0, 0)).collect();
         // Warm both the prompt and decode paths, including device JIT.
         engine.batch(&rows, true)?;
+        // Force a fixed number of steps even if a sequence emits EOS.
+        let interval = args.sync_every.unwrap_or(1) as usize;
+        let chunks = || {
+            (from..from + 64)
+                .step_by(interval)
+                .map(|pos| (pos, interval.min(from + 64 - pos)))
+        };
+        // Run the shapes of the timed chunks first, so that no graph is captured
+        // under the timer. The last position of a chunk decides its attention
+        // splits. The prompt starts at position 0, which resets the Mamba state
+        // and convolution history, and each KV position written here is written
+        // again before it is read, so these steps change no token.
+        for (pos, steps) in chunks() {
+            rows.iter_mut().for_each(|row| row.1 = pos + steps - 1);
+            engine.batch(&rows, true)?;
+        }
         let start = Instant::now();
         let mut next = Vec::new();
         for (pos, _) in prompts[0].iter().enumerate() {
@@ -140,10 +163,7 @@ fn benchmark(
         let mut stops = 0;
         let mut trace = vec![];
         let start = Instant::now();
-        // Force a fixed number of steps even if a sequence emits EOS.
-        let interval = args.sync_every.unwrap_or(1) as usize;
-        for pos in (len..len + 64).step_by(interval) {
-            let steps = interval.min(len + 64 - pos);
+        for (pos, steps) in chunks() {
             for (slot, p, id) in &mut rows {
                 *p = pos;
                 *id = next[*slot] as usize;

@@ -2,7 +2,7 @@
 
 A Rust inference engine for **Falcon-H1-Tiny-90M-Instruct**. It runs the Q8_0 GGUF on NVIDIA GPUs with custom CUDA kernels or on a CPU with a Rust reference implementation.
 
-On an RTX 4060 Ti 16 GB, the engine reached **~32,000 aggregate decode tokens/s** across 256 concurrent sequences. That's about **125 tokens/s per sequence** on a short prompt. [See the benchmark setup and trade-offs](BENCHMARK.md).
+On an RTX 5080 16 GB, the engine decodes **~138,000 aggregate tokens/s** across 256 concurrent sequences on a short prompt, about **540 tokens/s per sequence**. A single sequence runs at ~2,500 tokens/s. An earlier version reached ~32,000 tokens/s on an RTX 4060 Ti 16 GB. [See the benchmark setup and trade-offs](BENCHMARK.md).
 
 > This is just a vibe-coded “what if?” experiment. It’s nowhere near useful or polished. It should go without saying: _don't use this anywhere near production_.
 
@@ -19,9 +19,9 @@ make download-model
 ./target/release/falconrs "What is the capital of France?"
 ```
 
-The download target fetches the [Q8_0 weights from TII](https://huggingface.co/tiiuae/Falcon-H1-Tiny-90M-Instruct-GGUF) into `model/`. Keep a single GGUF there. The loader expects this specific architecture and tensor layout.
+The download target fetches the [Q8_0 weights from TII](https://huggingface.co/tiiuae/Falcon-H1-Tiny-90M-Instruct-GGUF) into `model/`. Keep a single GGUF there. The loader expects this specific architecture and tensor layout. It rejects a file whose tensors are missing, duplicated, of the wrong type or shape or not finite, or whose vocabulary does not fit the tokenizer, and says what is wrong.
 
-The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cpu` or `--runtime cuda` to choose explicitly. CUDA kernels target SM 7.5 or newer, with INT8 Tensor Core projections on SM 8.0+ for capacities of at least 16 slots.
+The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cpu` or `--runtime cuda` to choose explicitly. CUDA needs compute capability 7.5 (Turing) or newer. INT8 Tensor Core projections are used on 8.0+ for capacities of at least 16 slots. If `clang++` or the driver does not support the GPU's own target, the engine tries older ones and prints which one it uses.
 
 ## Serve requests
 
@@ -29,13 +29,23 @@ The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cp
 ./target/release/falconrs --turbo --server
 ```
 
-Turbo enables parallel normalization, INT8 recurrent state and CUDA Graphs with overlapping attention and Mamba branches. It defaults to 256 slots with 2,048 tokens each. For longer conversations, trade concurrency for context:
+Turbo enables parallel normalization, INT8 recurrent state and CUDA Graphs with overlapping attention and Mamba branches. It defaults to 256 slots with 2,048 tokens each and takes up to 1,024. For longer conversations, trade concurrency for context:
 
 ```sh
 ./target/release/falconrs --turbo --server --batch-size 64 --context-length 8192
+./target/release/falconrs --turbo --server --batch-size 1024 --context-length 1024
 ```
 
-Each slot's budget includes the prompt and generated tokens. Both limits affect VRAM use. INT8 recurrent state can change predictions independently of the KV cache format.
+Each slot's budget includes the prompt and generated tokens. Both limits affect VRAM use. Turbo needs about 12 KiB per slot and context position, plus 2 MiB per slot; the engine reports when a configuration does not fit. INT8 recurrent state can change predictions independently of the KV cache format.
+
+### Recommended for long contexts: INT8 KV cache
+
+```sh
+./target/release/falconrs --turbo --server --kv-cache-format int8
+./target/release/falconrs --turbo --server --kv-cache-format int8 --context-length 8192
+```
+
+`--kv-cache-format int8` cuts the KV cache to about 6.2 KiB per slot and position. On the RTX 5080, decoding with a nearly full context is 1.7–1.8 times faster with many slots, and 256 slots of 8,192 tokens fit in 16 GB. It changes some predictions: over 129,600 positions of long texts, 95.2% of the greedy choices matched the FP16 cache and perplexity rose by about 0.3%, with no loss that grows with the position. Turbo keeps the FP16 cache by default. [Speed and quality measurements](BENCHMARK.md#int8-kv-cache).
 
 Send a streaming chat request from another terminal:
 
@@ -52,6 +62,8 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 The server supports a subset of the OpenAI chat and text completion APIs, plus `/v1/models`, `/health` and native `/completion`. Decoding is greedy. The API has no authentication and binds to localhost by default.
 
+If the GPU fails, the server stays up but answers `/health` and all completion requests with status 503 until it is restarted. Streams that were running end with an `{"error": ...}` event.
+
 ## Reproduce the measurements
 
 ```sh
@@ -67,6 +79,6 @@ To include prompt processing, streaming and HTTP overhead, start the Turbo serve
 python3 tests/stress.py 8080 256 32
 ```
 
-That workload measured **~20,700 aggregate tokens/s** on the same GPU. Results depend on prompt length, concurrency, GPU clocks and client overhead.
+That workload measured **~47,000 aggregate tokens/s** on the RTX 5080, where the Python client is a large part of the time. Results depend on prompt length, concurrency, GPU clocks and client overhead.
 
-Run `./target/release/falconrs --help` for all options. Use `cargo test --release` for unit tests. [BENCHMARK.md](BENCHMARK.md) covers GPU checks, precision comparisons and experimental flags.
+Run `./target/release/falconrs --help` for the user options; hidden experimental flags are described in [BENCHMARK.md](BENCHMARK.md). Use `cargo test --release` for unit tests. BENCHMARK.md also covers GPU checks and precision comparisons.

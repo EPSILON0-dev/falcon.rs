@@ -1,4 +1,4 @@
-use crate::{BATCH, CONTEXT, cuda};
+use crate::{BATCH, CONTEXT, MAX_BATCH, cuda};
 use clap::{Parser, ValueEnum};
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -59,8 +59,8 @@ pub struct Args {
     pub server_ip: String,
     #[arg(long, help_heading="HTTP server", value_parser=clap::value_parser!(u16).range(1..), help="HTTP port [default: 8080]")]
     server_port: Option<u16>,
-    /// Maximum simultaneous streams (CUDA 1–256, CPU 1–64).
-    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","256"), default_value_t=BATCH as u16, value_parser=clap::value_parser!(u16).range(1..=256))]
+    /// Maximum simultaneous streams (CUDA 1–1024, CPU 1–64).
+    #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","256"), default_value_t=BATCH as u16, value_parser=clap::value_parser!(u16).range(1..=MAX_BATCH as i64))]
     pub batch_size: u16,
     /// Measure CUDA decode throughput over 64 steps after a 20-token prompt.
     #[arg(long, help_heading="Benchmark", conflicts_with_all=["server","prompt","device_list"])]
@@ -68,6 +68,14 @@ pub struct Args {
     /// Decode N steps before reading GPU results (1–64, default 1).
     #[arg(long, help_heading="Benchmark", requires="benchmark", value_parser=clap::value_parser!(u32).range(1..=64))]
     pub sync_every: Option<u32>,
+    /// Run the timed decode steps at positions P..P+63 [default: after the prompt].
+    #[arg(
+        long,
+        value_name = "P",
+        help_heading = "Benchmark",
+        requires = "benchmark"
+    )]
+    pub benchmark_position: Option<u32>,
     /// Write generated token IDs as a JSON array.
     #[arg(long, help_heading = "Benchmark", requires = "benchmark")]
     pub trace: Option<std::path::PathBuf>,
@@ -80,7 +88,7 @@ pub struct Args {
     /// Store Mamba state in INT8 (overrides FP16, can change output).
     #[arg(long, help_heading = "CUDA")]
     pub cuda_i8: bool,
-    /// Reuse GPU launch plans when the number of active streams stays constant.
+    /// Reuse captured GPU launch plans for steps with the same number of active streams.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_graphs: bool,
     /// Overlap attention and Mamba. Enables graph replay.
@@ -89,9 +97,17 @@ pub struct Args {
     /// Use FP16 Tensor Core projections with FP32 accumulation (SM 8.0+).
     #[arg(long, help_heading = "CUDA", conflicts_with = "cuda_async")]
     pub cuda_fp16: bool,
-    /// Double-buffer weight loads on Tensor Cores. Experimental, slower on RTX 4060 Ti.
+    /// Double-buffer weight loads on Tensor Cores (SM 8.0+, at least 16 slots).
+    /// Experimental, slower on RTX 4060 Ti.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_async: bool,
+    /// Experimental: e4m3 projections with power-of-two block scales (compute
+    /// capability 12.0 only). Changes the output; see --cuda-mxfp8-int8.
+    #[arg(long, hide = true, conflicts_with_all = ["cuda_fp16", "cuda_async"])]
+    pub cuda_mxfp8: bool,
+    /// Projections --cuda-mxfp8 leaves in INT8: proj,attn_out,ssm_out,up,down,head.
+    #[arg(long, hide = true, requires = "cuda_mxfp8", value_name = "LIST")]
+    pub cuda_mxfp8_int8: Option<String>,
     /// Text to generate from. One prompt uses one slot.
     pub prompt: Vec<String>,
 }
@@ -106,7 +122,8 @@ impl Args {
             || self.cuda_graphs
             || self.cuda_parallel
             || self.cuda_async
-            || self.cuda_fp16;
+            || self.cuda_fp16
+            || self.cuda_mxfp8;
         let require_cuda = cuda_flags || self.benchmark || runtime == Some(Cuda);
         if require_cuda && runtime == Some(Cpu) {
             return Err("CUDA options and --benchmark cannot be used with CPU".into());
@@ -142,6 +159,22 @@ impl Args {
             return Err("CPU supports at most 64 slots".into());
         }
         Ok(None)
+    }
+    /// First position of the 64 timed benchmark steps after a `prompt`-token prompt:
+    /// --benchmark-position, or right after the prompt.
+    pub fn benchmark_start(&self, prompt: usize) -> Result<usize, String> {
+        let (name, position) = match self.benchmark_position {
+            Some(position) => ("--benchmark-position", position as usize),
+            None => ("The benchmark's start position", prompt),
+        };
+        let context = self.context_length as usize;
+        if position < prompt || position.saturating_add(64) > context {
+            return Err(format!(
+                "{name} {position} is out of range: 64 steps after a {prompt}-token \
+                 prompt need {prompt} <= P <= context length - 64 (context length {context})"
+            ));
+        }
+        Ok(position)
     }
     pub fn port(&self) -> Result<u16, String> {
         match (&self.prompt[..], self.server_port) {
@@ -179,6 +212,8 @@ mod tests {
         ])
         .unwrap();
         assert!(args.select().unwrap().is_none());
+        let large = Args::try_parse_from(["falconrs", "--cpu", "--batch-size", "1024"]).unwrap();
+        assert!(large.select().is_err());
         assert_eq!(args.kv_cache_format, Some(Format::Int8));
         assert_eq!(
             (args.batch_size, args.context_length, args.port().unwrap()),
@@ -193,10 +228,43 @@ mod tests {
         );
     }
     #[test]
+    fn benchmark_position() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(
+                ["falconrs", "--benchmark", "--context-length", "2048"]
+                    .iter()
+                    .chain(extra),
+            )
+            .unwrap()
+        };
+        assert_eq!(parse(&[]).benchmark_start(20), Ok(20));
+        for position in [20, 1960, 1984] {
+            let args = parse(&["--benchmark-position", &position.to_string()]);
+            assert_eq!(args.benchmark_start(20), Ok(position));
+        }
+        for position in ["19", "1985", "4294967295"] {
+            let args = parse(&["--benchmark-position", position]);
+            assert!(args.benchmark_start(20).is_err());
+        }
+        assert!(Args::try_parse_from(["falconrs", "--benchmark-position", "100"]).is_err());
+        // The default position has the same limits.
+        let short = |context: &str| {
+            Args::try_parse_from(["falconrs", "--benchmark", "--context-length", context])
+                .unwrap()
+                .benchmark_start(20)
+        };
+        assert_eq!(short("84"), Ok(20));
+        assert_eq!(
+            short("83").unwrap_err(),
+            "The benchmark's start position 20 is out of range: 64 steps after a 20-token \
+             prompt need 20 <= P <= context length - 64 (context length 83)"
+        );
+    }
+    #[test]
     fn invalid_options() {
         for (flag, value) in [
             ("--batch-size", "0"),
-            ("--batch-size", "257"),
+            ("--batch-size", "1025"),
             ("--context-length", "0"),
             ("--context-length", "8193"),
             ("--server-port", "65536"),

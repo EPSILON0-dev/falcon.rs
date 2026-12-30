@@ -16,6 +16,10 @@ type Ctx = *mut c_void;
 type Module = *mut c_void;
 type Function = *mut c_void;
 type Result<T> = std::result::Result<T, String>;
+const OUT_OF_MEMORY: CuResult = 2;
+// The error of an allocation that does not fit, replaced by a report of the sizes.
+const NO_MEMORY: &str = "CUDA out of memory";
+const FAILED: &str = "The CUDA engine stopped after an earlier error";
 
 struct Driver {
     event_create: unsafe extern "C" fn(*mut Ctx, u32) -> CuResult,
@@ -45,6 +49,7 @@ struct Driver {
     copy_in: unsafe extern "C" fn(DevicePtr, *const c_void, usize) -> CuResult,
     copy_out: unsafe extern "C" fn(*mut c_void, DevicePtr, usize) -> CuResult,
     memset: unsafe extern "C" fn(DevicePtr, u8, usize) -> CuResult,
+    memory_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
     module_load: unsafe extern "C" fn(*mut Module, *const c_void) -> CuResult,
     module_unload: unsafe extern "C" fn(Module) -> CuResult,
     module_func: unsafe extern "C" fn(*mut Function, Module, *const c_char) -> CuResult,
@@ -67,7 +72,36 @@ fn check(code: CuResult, op: &str) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
-        Err(format!("CUDA {op} failed: error {code}"))
+        Err(format!("CUDA {op} failed: {}", error_text(code)))
+    }
+}
+
+// The driver's name and description of an error code. Looked up only when one
+// occurs, through a handle of its own: check has no Driver.
+fn error_text(code: CuResult) -> String {
+    type Lookup = unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult;
+    let mut parts = vec![];
+    unsafe {
+        let library = libc::dlopen(c"libcuda.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if !library.is_null() {
+            for symbol in [c"cuGetErrorName", c"cuGetErrorString"] {
+                let p = libc::dlsym(library, symbol.as_ptr());
+                if p.is_null() {
+                    continue;
+                }
+                let lookup = std::mem::transmute::<*mut c_void, Lookup>(p);
+                let mut text = ptr::null();
+                if lookup(code, &mut text) == 0 && !text.is_null() {
+                    let text = std::ffi::CStr::from_ptr(text);
+                    parts.push(text.to_string_lossy().into_owned());
+                }
+            }
+            libc::dlclose(library);
+        }
+    }
+    match &parts[..] {
+        [name, description] => format!("{name} ({description}), error {code}"),
+        _ => format!("error {code}"),
     }
 }
 
@@ -116,6 +150,7 @@ impl Driver {
                 copy_in: sym!("cuMemcpyHtoD_v2"),
                 copy_out: sym!("cuMemcpyDtoH_v2"),
                 memset: sym!("cuMemsetD8_v2"),
+                memory_info: sym!("cuMemGetInfo_v2"),
                 module_load: sym!("cuModuleLoadData"),
                 module_unload: sym!("cuModuleUnload"),
                 module_func: sym!("cuModuleGetFunction"),
@@ -160,22 +195,245 @@ pub fn devices() -> Vec<String> {
     }
 }
 
+// Desktop and datacenter targets known to clang, as compute capability * 10.
+const GPU_ARCHS: [i32; 7] = [75, 80, 86, 89, 90, 100, 120];
+
+// The targets to try on a device, newest first: the known ones it supports, down
+// to the oldest that has the code path (Tensor Cores need sm_80). Newer or
+// unlisted devices start at the closest older target.
+fn arch_candidates(major: i32, minor: i32, tensor: bool) -> Vec<i32> {
+    let baseline = if tensor { 80 } else { GPU_ARCHS[0] };
+    let supported = baseline..=major * 10 + minor;
+    GPU_ARCHS
+        .into_iter()
+        .rev()
+        .filter(|arch| supported.contains(arch))
+        .collect()
+}
+
+fn check_device(major: i32, minor: i32) -> Result<()> {
+    if major * 10 + minor < GPU_ARCHS[0] {
+        return Err(format!(
+            "This GPU has compute capability {major}.{minor}, the CUDA engine needs 7.5 \
+             (Turing) or newer; without CUDA options, --runtime cpu still works"
+        ));
+    }
+    Ok(())
+}
+
+enum BuildError {
+    // No other target would do better.
+    Stop(String),
+    // This target failed, an older one may work.
+    Target(String),
+}
+
+// Why clang++ could not be started.
+fn clang_error(error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        "clang++ not found: the CUDA kernels are compiled at every start, which needs \
+         clang++ on PATH"
+            .into()
+    } else {
+        format!("Cannot run clang++ for CUDA: {error}")
+    }
+}
+
+// Builds for the first of the candidates that works and returns it.
+fn first_target<T>(
+    candidates: &[i32],
+    mut build: impl FnMut(i32) -> std::result::Result<T, BuildError>,
+) -> Result<(i32, T)> {
+    for (i, &arch) in candidates.iter().enumerate() {
+        match build(arch) {
+            Ok(built) => return Ok((arch, built)),
+            Err(BuildError::Stop(error)) => return Err(error),
+            Err(BuildError::Target(error)) => match candidates.get(i + 1) {
+                // Compiler logs end in a newline.
+                Some(next) => {
+                    eprintln!("CUDA: {}\nCUDA: retrying with sm_{next}", error.trim_end())
+                }
+                None => return Err(error),
+            },
+        }
+    }
+    Err("No CUDA target for this GPU".into())
+}
+
+// Row widths of the fused per-layer projection [q | k | v | SSM input], as in
+// kernels/cuda/falcon.cu.
+const QUERY_WIDTH: usize = 512;
+const KV_WIDTH: usize = 128;
+const SSM_INPUT_WIDTH: usize = 1688;
+const PROJECTION_WIDTH: usize = QUERY_WIDTH + 2 * KV_WIDTH + SSM_INPUT_WIDTH;
+
+// Positions per attention tile and floats per tile partial, as in
+// kernels/cuda/falcon.cu.
+const ATTENTION_TILE: usize = 128;
+const PARTIAL_FLOATS: usize = 64 + 2;
+
+// Which projections --cuda-mxfp8 runs in MXFP8. The others, named in
+// --cuda-mxfp8-int8, stay INT8 together with the activations they read.
+#[derive(Clone, Copy, Default)]
+struct Mxfp8 {
+    enabled: bool,
+    proj: bool, // the fused [q | k | v | SSM input] projection
+    attn_out: bool,
+    ssm_out: bool,
+    up: bool, // the fused FFN up and gate projections
+    down: bool,
+    head: bool,
+}
+
+impl Mxfp8 {
+    fn new(enabled: bool, int8: Option<&str>) -> Result<Self> {
+        let mut this = Self {
+            enabled,
+            proj: enabled,
+            attn_out: enabled,
+            ssm_out: enabled,
+            up: enabled,
+            down: enabled,
+            head: enabled,
+        };
+        for name in int8.into_iter().flat_map(|list| list.split(',')) {
+            *match name {
+                "proj" => &mut this.proj,
+                "attn_out" => &mut this.attn_out,
+                "ssm_out" => &mut this.ssm_out,
+                "up" => &mut this.up,
+                "down" => &mut this.down,
+                "head" => &mut this.head,
+                _ => return Err(format!("Unknown projection {name:?} in --cuda-mxfp8-int8")),
+            } = false;
+        }
+        Ok(this)
+    }
+}
+
+// The magnitude of an e4m3 code 0..=126: 3 mantissa bits, exponent bias 7,
+// subnormals below 2^-6. Code 127 is NaN and there is no infinity.
+pub(crate) fn e4m3_value(code: u8) -> f32 {
+    let (exponent, mantissa) = (i32::from(code >> 3), f32::from(code & 7));
+    if exponent == 0 {
+        mantissa / 8. / 64.
+    } else {
+        (1. + mantissa / 8.) * 2f32.powi(exponent - 7)
+    }
+}
+
+// Round to nearest, ties to the even code, saturating at 448.
+pub(crate) fn e4m3(x: f32, table: &[f32; 127]) -> u8 {
+    let magnitude = x.abs();
+    let above = table.partition_point(|&v| v < magnitude).min(126);
+    let code = if above == 0 {
+        0
+    } else {
+        let (low, high) = (magnitude - table[above - 1], table[above] - magnitude);
+        if low < high || low == high && above % 2 == 1 {
+            above - 1
+        } else {
+            above
+        }
+    };
+    code as u8 | u8::from(x.is_sign_negative()) << 7
+}
+
+// The ue8m0 byte, a biased exponent, for values up to `peak`: the smallest power
+// of two that keeps them within 448, as in store_activation.
+pub(crate) fn ue8m0_for(peak: f32) -> u8 {
+    (((peak.to_bits() + 0x1f_ffff) >> 23) as i32 - 8).clamp(0, 253) as u8
+}
+
+// One block of 32 weights: e4m3 codes and their shared scale byte.
+pub(crate) fn mxfp8_block(block: &[i8; 32], scale: f32, table: &[f32; 127]) -> ([u8; 32], u8) {
+    let values = block.map(|v| v as f32 * scale);
+    let sf = ue8m0_for(values.iter().fold(0f32, |a, b| a.max(b.abs())));
+    let inverse = f32::from_bits((254 - u32::from(sf)) << 23);
+    (values.map(|v| e4m3(v * inverse, table)), sf)
+}
+
+// The split-K form of an attention op: a tile kernel writes partials to memory and
+// a merge kernel folds them, with the same results as the single kernel.
+struct Split {
+    tiles: Function,
+    merge: Function,
+    tiles_args: Vec<u64>,
+    merge_args: Vec<u64>,
+}
+
+// The single attention kernel runs one block per (row, KV head), and a block
+// walks its tiles one after another, so few rows leave the GPU waiting on memory.
+// Split-K spreads the tiles over `splits` blocks per (row, KV head): the tiles of
+// the longest row rounded up to a power of two, with a limit on the blocks in all
+// (tuned on an RTX 5080, 84 SMs). There can be more blocks than tiles, after the
+// rounding or for shorter rows; those without a tile return at once.
+// FP16: about 1024; with 256 rows every SM already has six blocks and splitting
+// did not pay. INT8 blocks hold less in registers and kept gaining up to about
+// 8192, also with 256 rows. Powers of two keep the splits, and with them the
+// captured graph, stable as rows grow.
+fn attention_splits(rows: usize, longest: usize, int8: bool) -> usize {
+    let (blocks, most_rows) = if int8 { (8192, 256) } else { (1024, 255) };
+    if rows > most_rows {
+        return 1;
+    }
+    let tiles = longest.div_ceil(ATTENTION_TILE).next_power_of_two();
+    tiles.min(1 << (blocks / (2 * rows)).ilog2())
+}
+
+// The matrix whose rows are those of the parts, one after another.
+fn concat_rows<const N: usize>(parts: [&Tensor; N]) -> Tensor {
+    Tensor {
+        blocks: parts.iter().flat_map(|t| &t.blocks).copied().collect(),
+        ..Default::default()
+    }
+}
+
+// Captured graphs kept for reuse. Under changing load the row count wanders over
+// a few dozen values; 64 graphs replayed 89-99% of the server's steps, and 128
+// no more than that. A graph takes about 1.4 MB of GPU and 2.6 MB of host memory.
+const GRAPHS: usize = 64;
+
+// What a captured graph fixes: sampling or prefill, the rows and the splits.
+type Shape = (bool, usize, usize);
+
 struct Op {
+    split: Option<Split>,
     branch: bool,
     join: bool,
     function: Function,
-    width: usize,
+    // Blocks and threads per block of the grid's x dimension.
+    grid: usize,
+    block: usize,
     tile: usize,
     args: Vec<u64>,
 }
 pub struct Engine {
     driver: Arc<Driver>,
     context: Ctx,
+    // The kernels looked up from here on. With --cuda-mxfp8 one of `modules`,
+    // chosen by use_formats; otherwise the only one.
     module: Module,
+    // Indexed by MX_IN + 2 * MX_OUT.
+    modules: Vec<Module>,
+    mxfp8: Mxfp8,
+    #[cfg(test)]
+    logits: DevicePtr,
     allocations: Vec<DevicePtr>,
-    // Bound the cache to one prefill and one decode graph.
-    graphs: [(usize, Ctx); 2],
-    previous: [usize; 2],
+    // While planning, buffers are only added up in bytes, not allocated.
+    planning: bool,
+    bytes: usize,
+    // The least recently used graph comes first.
+    graphs: Vec<(Shape, Ctx)>,
+    // Tokens of the last submitted steps and whether they were sampled.
+    submitted: (usize, bool),
+    // A driver error while running: the context is usually unusable after one.
+    failed: bool,
+    // A graph did not fit in memory: no more of them are captured.
+    graphs_oom: bool,
+    // Steps replayed from a graph that an earlier call captured.
+    #[cfg(test)]
+    pub cached_steps: usize,
     branch: Ctx,
     fence: Ctx,
     capture: Ctx,
@@ -187,6 +445,7 @@ pub struct Engine {
     result: DevicePtr,
     capacity: usize,
     context_len: usize,
+    kv_int8: bool,
     pos: usize,
 }
 
@@ -195,11 +454,7 @@ impl Drop for Engine {
         unsafe {
             let _ = (self.driver.ctx_set_current)(self.context);
             let _ = (self.driver.ctx_sync)();
-            for (_, exec) in self.graphs {
-                if !exec.is_null() {
-                    (self.driver.exec_destroy)(exec);
-                }
-            }
+            self.destroy_graphs();
             if !self.fence.is_null() {
                 (self.driver.event_destroy)(self.fence);
             }
@@ -212,8 +467,10 @@ impl Drop for Engine {
             for &p in &self.allocations {
                 (self.driver.free)(p);
             }
-            if !self.module.is_null() {
-                (self.driver.module_unload)(self.module);
+            for &module in &self.modules {
+                if !module.is_null() {
+                    (self.driver.module_unload)(module);
+                }
             }
             if !self.context.is_null() {
                 (self.driver.ctx_destroy)(self.context);
@@ -225,8 +482,16 @@ impl Drop for Engine {
 impl Engine {
     fn alloc(&mut self, bytes: usize, data: Option<*const c_void>) -> Result<DevicePtr> {
         let mut p = 0;
+        if self.planning {
+            self.bytes += bytes;
+            return Ok(p);
+        }
         unsafe {
-            check((self.driver.alloc)(&mut p, bytes), "allocation")?;
+            let code = (self.driver.alloc)(&mut p, bytes);
+            if code == OUT_OF_MEMORY {
+                return Err(NO_MEMORY.into());
+            }
+            check(code, "allocation")?;
             self.allocations.push(p);
             if let Some(data) = data {
                 check((self.driver.copy_in)(p, data, bytes), "upload")?;
@@ -235,6 +500,43 @@ impl Engine {
             }
         }
         Ok(p)
+    }
+    // Free and total bytes of the device. Free excludes other processes.
+    fn memory(&self) -> Result<(usize, usize)> {
+        let (mut free, mut total) = (0, 0);
+        unsafe {
+            check(
+                (self.driver.memory_info)(&mut free, &mut total),
+                "memory query",
+            )?;
+        }
+        Ok((free, total))
+    }
+    fn memory_error(&self, int8: bool, free: usize, total: usize) -> String {
+        let gib = |bytes: usize| bytes as f64 / (1u64 << 30) as f64;
+        // The buffers fit by their sizes, yet allocating them failed.
+        let shortage = if self.bytes > free {
+            format!("but only {:.1} of {:.1} GiB is free", gib(free), gib(total))
+        } else {
+            format!(
+                "and allocating them failed although {:.1} of {:.1} GiB was free: memory is \
+                 fragmented, or another process took some in the meantime",
+                gib(free),
+                gib(total)
+            )
+        };
+        format!(
+            "Not enough GPU memory: {} slots of {} tokens need {:.1} GiB, {shortage}. \
+             Lower --batch-size or --context-length{}.",
+            self.capacity,
+            self.context_len,
+            gib(self.bytes),
+            if int8 {
+                ""
+            } else {
+                ", or use --kv-cache-format int8"
+            }
+        )
     }
     fn floats(&mut self, data: &[f32]) -> Result<DevicePtr> {
         self.alloc(std::mem::size_of_val(data), Some(data.as_ptr().cast()))
@@ -282,12 +584,99 @@ impl Engine {
             self.floats(&d)?,
         ))
     }
-    fn op(&mut self, name: &str, width: usize, tile: usize, args: &[u64]) -> Result<()> {
-        let (name, width, tile) = if name == "gemm" && self.tensor {
-            ("tensor", (args[7] as usize * 4).next_multiple_of(128), 16)
+    // As matrix for the Tensor Core layout, converted to e4m3. The scale bytes
+    // of four consecutive blocks of a weight row share a word.
+    fn matrix_mxfp8(
+        &mut self,
+        t: &Tensor,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        if t.blocks.len() != rows * cols / 32
+            || !rows.is_multiple_of(8)
+            || !cols.is_multiple_of(128)
+        {
+            return Err("Unexpected CUDA matrix shape".into());
+        }
+        let table = std::array::from_fn(|i| e4m3_value(i as u8));
+        let mut q = vec![0u8; rows * cols];
+        let mut d = vec![0u8; t.blocks.len()];
+        for (r, blocks) in t.blocks.chunks_exact(cols / 32).enumerate() {
+            for (b, (block, scale)) in blocks.iter().enumerate() {
+                let (codes, sf) = mxfp8_block(block, *scale, &table);
+                d[(b / 4 * rows + r) * 4 + b % 4] = sf;
+                for (j, &v) in codes.iter().enumerate() {
+                    let word = (b * rows + r / 8 * 8) * 8 + j / 16 * 32 + r % 8 * 4 + j % 16 / 4;
+                    q[word * 4 + j % 4] = v;
+                }
+            }
+        }
+        Ok((
+            self.alloc(q.len(), Some(q.as_ptr().cast()))?,
+            self.alloc(d.len(), Some(d.as_ptr().cast()))?,
+        ))
+    }
+    // Picks the kernel variants for the ops added next.
+    fn use_formats(&mut self, mx_in: bool, mx_out: bool) {
+        if self.mxfp8.enabled {
+            self.module = self.modules[usize::from(mx_in) + 2 * usize::from(mx_out)];
+        }
+    }
+    // A block of most kernels has up to 128 threads and the grid covers width.
+    fn layout(width: usize) -> (usize, usize) {
+        let block = (1 << width.trailing_zeros()).min(128);
+        (width / block, block)
+    }
+    // A projection of `blocks` 32-column blocks to `width` outputs per row, with
+    // the epilogue "" or "_swiglu". Its kernels fix the number of blocks by name.
+    fn gemm(&mut self, epilogue: &str, blocks: usize, width: usize, args: &[u64]) -> Result<()> {
+        let (name, shape, tile) = if self.tensor {
+            // A warp computes eight outputs of each of its 16 rows.
+            let width = (width * 4).next_multiple_of(128);
+            (format!("tensor{epilogue}{blocks}"), Self::layout(width), 16)
         } else {
-            (name, width, tile)
+            // One thread per 32-column block and output column of the block;
+            // with swiglu, for each of its two projections.
+            let (cols, projections) = if epilogue.is_empty() { (8, 1) } else { (32, 2) };
+            (
+                format!("gemm{epilogue}{blocks}"),
+                (width / cols, cols * blocks * projections),
+                4,
+            )
         };
+        self.push(&name, shape, tile, args)
+    }
+    // Every other kernel.
+    fn op(&mut self, name: &str, width: usize, args: &[u64]) -> Result<()> {
+        // norm_pack is one block per row, one thread per channel.
+        let shape = if name == "norm_pack" {
+            (1, width)
+        } else {
+            Self::layout(width)
+        };
+        self.push(name, shape, 1, args)
+    }
+    fn push(
+        &mut self,
+        name: &str,
+        (grid, block): (usize, usize),
+        tile: usize,
+        args: &[u64],
+    ) -> Result<()> {
+        let function = self.function(name)?;
+        self.ops.push(Op {
+            split: None,
+            branch: false,
+            join: false,
+            function,
+            grid,
+            block,
+            tile,
+            args: args.to_vec(),
+        });
+        Ok(())
+    }
+    fn function(&self, name: &str) -> Result<Function> {
         let mut f = ptr::null_mut();
         let name = CString::new(name).unwrap();
         unsafe {
@@ -296,13 +685,28 @@ impl Engine {
                 "find kernel",
             )?;
         }
-        self.ops.push(Op {
-            branch: false,
-            join: false,
-            function: f,
-            width,
-            tile,
-            args: args.to_vec(),
+        Ok(f)
+    }
+    // Attach the split-K form to the attention op just added. Arguments after
+    // scales are those of the rotary step inside attention_rope.
+    fn split_attention(&mut self, partials: DevicePtr) -> Result<()> {
+        let op = self.ops.last().ok_or("No attention op")?;
+        let &[meta, q, keys, values, out, scales, ref rope @ ..] = op.args.as_slice() else {
+            return Err("Unexpected attention arguments".into());
+        };
+        let tiles = self.function(if rope.is_empty() {
+            "attention_split"
+        } else {
+            "attention_rope_split"
+        })?;
+        let merge = self.function("attention_merge")?;
+        let tiles_args = [&[meta, q, keys, values, partials], rope].concat();
+        let op = self.ops.last_mut().ok_or("No attention op")?;
+        op.split = Some(Split {
+            tiles,
+            merge,
+            tiles_args,
+            merge_args: vec![meta, partials, out, scales],
         });
         Ok(())
     }
@@ -314,6 +718,7 @@ impl Engine {
     ) -> Result<Self> {
         let driver = Driver::load()?;
         let mut major = 0;
+        let mut minor = 0;
         let mut dev = 0;
         let mut context = ptr::null_mut();
         unsafe {
@@ -326,15 +731,35 @@ impl Engine {
                 "compute capability",
             )?;
             check(
+                (driver.attribute)(&mut minor, 76, dev),
+                "compute capability",
+            )?;
+            check_device(major, minor)?;
+        }
+        if args.cuda_mxfp8 && (major, minor) != (12, 0) {
+            return Err(format!(
+                "--cuda-mxfp8 needs a Blackwell GPU of compute capability 12.0, this one is \
+                 {major}.{minor}"
+            ));
+        }
+        let mxfp8 = Mxfp8::new(args.cuda_mxfp8, args.cuda_mxfp8_int8.as_deref())?;
+        // Only the Engine destroys the context: nothing may return between its
+        // creation and the Engine's.
+        unsafe {
+            check(
                 (driver.ctx_create)(&mut context, 0, dev),
                 "context creation",
             )?;
         }
         let fp16 = args.cuda_fp16;
-        let tensor = major >= 8 && (capacity >= 16 || fp16);
+        let tensor = major >= 8 && (capacity >= 16 || fp16 || mxfp8.enabled);
         let mut engine = Self {
-            graphs: [(0, ptr::null_mut()); 2],
-            previous: [0; 2],
+            graphs: Vec::with_capacity(GRAPHS),
+            submitted: (0, false),
+            failed: false,
+            graphs_oom: false,
+            #[cfg(test)]
+            cached_steps: 0,
             branch: ptr::null_mut(),
             fence: ptr::null_mut(),
             capture: ptr::null_mut(),
@@ -343,19 +768,35 @@ impl Engine {
             driver,
             context,
             module: ptr::null_mut(),
+            modules: vec![],
+            mxfp8,
+            #[cfg(test)]
+            logits: 0,
             allocations: vec![],
+            planning: false,
+            bytes: 0,
             ops: vec![],
             prefill_end: 0,
             meta: 0,
             result: 0,
             capacity,
             context_len: args.context_length as usize,
+            kv_int8: args.kv_cache_format == Some(crate::cli::Format::Int8),
             pos: 0,
         };
         let int8 = args.kv_cache_format == Some(crate::cli::Format::Int8);
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if fp16 && !tensor {
             return Err("FP16 projections require SM 8.0+".into());
+        }
+        // Only the Tensor Core kernels read it, and unlike --cuda-fp16 it does not
+        // select them.
+        if args.cuda_async && !tensor {
+            return Err(format!(
+                "--cuda-async needs the Tensor Core kernels: compute capability 8.0+ \
+                 and at least 16 slots (this GPU: {major}.{minor}, slots: {capacity}; \
+                 generating one response uses one slot)"
+            ));
         }
         let base = std::env::temp_dir().join(format!(
             "falcon-cuda-{}-{}",
@@ -380,50 +821,74 @@ impl Engine {
             .map_err(|e| e.to_string())?;
         let i8_state = args.turbo || args.cuda_i8;
         let half_state = args.turbo || args.cuda_fast;
-        let compile = std::process::Command::new("clang++")
-            .args([
-                "-O2",
-                "-ffp-contract=off",
-                "-x",
-                "cuda",
-                "--cuda-device-only",
-                "-nocudainc",
-                "-nocudalib",
-                if tensor {
-                    "--cuda-gpu-arch=sm_80"
-                } else {
-                    "--cuda-gpu-arch=sm_75"
-                },
-                "-S",
-            ])
-            .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
-            .arg(format!("-DTENSOR={}", u8::from(tensor)))
-            .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
-            .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
-            .arg(format!("-DHALF_STATE={}", u8::from(half_state)))
-            .arg(format!("-DCONTEXT={}", engine.context_len))
-            .arg(format!("-DKV_INT8={}", u8::from(int8)))
-            .arg(&source)
-            .arg("-o")
-            .arg(&output)
-            .output();
-        let _ = std::fs::remove_file(source);
-        let compile = compile.map_err(|e| format!("Cannot run clang++ for CUDA: {e}"))?;
-        if !compile.status.success() {
-            return Err(format!(
-                "CUDA compilation failed: {}",
-                String::from_utf8_lossy(&compile.stderr)
-            ));
+        let build = |arch: &str, formats: usize| -> std::result::Result<Module, BuildError> {
+            use BuildError::{Stop, Target};
+            let compile = std::process::Command::new("clang++")
+                .args([
+                    "-O3",
+                    "-ffp-contract=off",
+                    "-x",
+                    "cuda",
+                    "--cuda-device-only",
+                    "-nocudainc",
+                    "-nocudalib",
+                    "-S",
+                ])
+                .arg(format!("--cuda-gpu-arch=sm_{arch}"))
+                .args(mxfp8.enabled.then(|| format!("-DMX_IN={}", formats & 1)))
+                .args(mxfp8.enabled.then(|| format!("-DMX_OUT={}", formats >> 1)))
+                .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
+                .arg(format!("-DTENSOR={}", u8::from(tensor)))
+                .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
+                .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
+                .arg(format!("-DHALF_STATE={}", u8::from(half_state)))
+                .arg(format!("-DCONTEXT={}", engine.context_len))
+                .arg(format!("-DKV_INT8={}", u8::from(int8)))
+                .arg(&source)
+                .arg("-o")
+                .arg(&output)
+                .output()
+                .map_err(|e| Stop(clang_error(e)))?;
+            let log = String::from_utf8_lossy(&compile.stderr);
+            if !compile.status.success() {
+                // As clang words it for a target newer than itself.
+                return Err(Target(
+                    if log.contains("unsupported CUDA gpu architecture") {
+                        format!("this clang++ does not support sm_{arch}: {log}")
+                    } else {
+                        format!("CUDA compilation for sm_{arch} failed: {log}")
+                    },
+                ));
+            }
+            let ptx = std::fs::read(&output).map_err(|e| Stop(e.to_string()))?;
+            let ptx = CString::new(ptx).map_err(|e| Stop(e.to_string()))?;
+            let mut module = ptr::null_mut();
+            let code = unsafe { (engine.driver.module_load)(&mut module, ptx.as_ptr().cast()) };
+            match check(code, "module load") {
+                Ok(()) => Ok(module),
+                Err(e) if code == OUT_OF_MEMORY => Err(Stop(e)),
+                Err(e) => Err(Target(format!(
+                    "the driver rejected the sm_{arch} PTX: {e}\n{log}"
+                ))),
+            }
+        };
+        if mxfp8.enabled {
+            // The block-scaled mma exists only on sm_120a: no other target.
+            for formats in 0..4 {
+                let module = build("120a", formats)
+                    .map_err(|(BuildError::Stop(e) | BuildError::Target(e))| e)?;
+                engine.modules.push(module);
+            }
+        } else {
+            // Older targets serve older compilers and drivers.
+            let candidates = arch_candidates(major, minor, tensor);
+            let (arch, module) = first_target(&candidates, |arch| build(&arch.to_string(), 0))?;
+            if Some(&arch) != candidates.first() {
+                eprintln!("CUDA: using kernels built for sm_{arch}");
+            }
+            engine.modules.push(module);
         }
-        let ptx = std::fs::read(&output).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(output);
-        let ptx = CString::new(ptx).map_err(|e| e.to_string())?;
-        unsafe {
-            check(
-                (engine.driver.module_load)(&mut engine.module, ptx.as_ptr().cast()),
-                "module load",
-            )?;
-        }
+        engine.module = engine.modules[0];
         eprintln!(
             "CUDA: {}",
             devices()
@@ -431,7 +896,24 @@ impl Engine {
                 .map(String::as_str)
                 .unwrap_or("NVIDIA GPU")
         );
+        // Size every buffer first: a batch that cannot fit fails here with the
+        // sizes, not somewhere in the middle of allocating it.
+        engine.planning = true;
         engine.setup(w, int8, half_state, i8_state)?;
+        engine.planning = false;
+        engine.ops.clear();
+        // Read before anything is allocated, also for the report of a failure.
+        let (free, total) = engine.memory()?;
+        if engine.bytes > free {
+            return Err(engine.memory_error(int8, free, total));
+        }
+        if let Err(error) = engine.setup(w, int8, half_state, i8_state) {
+            // Fragmentation, or another process took memory in the meantime.
+            if error != NO_MEMORY {
+                return Err(error);
+            }
+            return Err(engine.memory_error(int8, free, total));
+        }
         if args.turbo || args.cuda_graphs || args.cuda_parallel {
             unsafe {
                 check(
@@ -462,31 +944,36 @@ impl Engine {
                 self.zeros(($n) * c)?
             };
         }
-        macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, 1, &[$($arg as u64),+])? } }
+        macro_rules! op { ($name:expr,$width:expr,$($arg:expr),+ $(,)?) => { self.op($name, $width, &[$($arg as u64),+])? } }
         macro_rules! proj {
-            ($weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
-                let (q, d) = self.matrix($weight, $rows, $cols)?;
-                self.op(
-                    "gemm",
-                    ($rows as usize).next_multiple_of(128),
-                    4,
-                    &[q, d, $a, $s, ($cols / 32) as u64, $dst, meta, $rows],
-                )?;
+            ($mx:expr,$weight:expr,$rows:expr,$cols:expr,$dst:expr,$a:expr,$s:expr) => {{
+                let (q, d) = if $mx {
+                    self.matrix_mxfp8($weight, $rows, $cols)?
+                } else {
+                    self.matrix($weight, $rows, $cols)?
+                };
+                self.use_formats($mx, false);
+                let args = [q, d, $a, $s, $dst, meta, $rows as u64];
+                self.gemm("", $cols / 32, $rows as usize, &args)?;
             }};
         }
+        let mx = self.mxfp8;
         let x = z!(512);
-        let q = z!(512);
-        let k = z!(128);
-        let v = z!(128);
-        let scores = z!(context * 8);
+        // Each part is addressed by its first column in the fused projection.
+        let projected = z!(PROJECTION_WIDTH);
+        let part = |column: usize| projected + 4 * column as u64;
+        let q = part(0);
+        let k = part(QUERY_WIDTH);
+        let v = part(QUERY_WIDTH + KV_WIDTH);
+        let input = part(QUERY_WIDTH + 2 * KV_WIDTH);
         let att_out = z!(512);
-        let input = z!(1688);
+        // Split-K attention: one partial per row, query head and tile.
+        let partials = z!(8 * context.div_ceil(ATTENTION_TILE) * PARTIAL_FLOATS);
         let conv = z!(896);
         let m_out = z!(512);
-        let up = z!(768);
-        let gate = z!(768);
         let down = z!(512);
-        // Both GEMMs read complete activation tiles and mask their stores.
+        // Packed activations: [a, s] for most kernels, [ma, ms] for mamba and the
+        // FFN. The tensor GEMMs read complete tiles of 16 rows.
         let ma = self.alloc(
             if self.fp16 { 1536 } else { 768 } * c.next_multiple_of(16),
             None,
@@ -507,13 +994,15 @@ impl Engine {
         }
         let rope = self.floats(&table)?;
         let (embedding, embedding_scale) = self.matrix(&w["token_embd.weight"], 32768, 512)?;
+        self.use_formats(false, false);
         op!("embed", 512, meta, embedding, embedding_scale, x);
         for i in 0..24 {
             let weight = |name: &str| &w[&format!("blk.{i}.{name}")];
             let norm_w = self.floats(&weight("attn_norm.weight").floats)?;
+            self.use_formats(false, mx.proj);
             op!(
                 "norm_pack",
-                128,
+                512,
                 x,
                 norm_w,
                 down,
@@ -522,21 +1011,55 @@ impl Engine {
                 a,
                 s
             );
-            proj!(weight("attn_q.weight"), 512, 512, q, a, s);
-            proj!(weight("attn_k.weight"), 128, 512, k, a, s);
-            proj!(weight("attn_v.weight"), 128, 512, v, a, s);
-            proj!(weight("ssm_in.weight"), 1688, 512, input, a, s);
-            let kv_words = context * if int8 { 66 } else { 128 };
-            let keys = self.alloc(kv_words * c * 2, None)?;
-            let values = self.alloc(kv_words * c * 2, None)?;
-            // Fork after all projections have consumed the normalized input.
+            let fused = concat_rows(
+                ["attn_q", "attn_k", "attn_v", "ssm_in"]
+                    .map(|name| weight(&format!("{name}.weight"))),
+            );
+            proj!(mx.proj, &fused, PROJECTION_WIDTH, 512, projected, a, s);
+            // Both heads of a position. INT8 heads are 64 bytes and a half
+            // scale, kept in blocks of 16 positions (KvBlock in falcon.cu).
+            let kv_bytes = if int8 {
+                (c * context).next_multiple_of(16) * 132
+            } else {
+                c * context * 256
+            };
+            let keys = self.alloc(kv_bytes, None)?;
+            let values = self.alloc(kv_bytes, None)?;
+            // Fork after the projection has consumed the normalized input.
             let branch_start = self.ops.len();
-            op!("rotary", 256, rope, meta, q, k, v, keys, values);
-            op!("attention", 256, meta, q, keys, values, scores, a, s);
-            proj!(weight("attn_output.weight"), 512, 512, att_out, a, s);
+            self.use_formats(false, mx.attn_out);
+            if self.tensor {
+                op!("rotary", 256, rope, meta, q, k, v, keys, values);
+                op!("attention", 256, meta, q, keys, values, a, s);
+            } else {
+                op!(
+                    "attention_rope",
+                    256,
+                    meta,
+                    q,
+                    keys,
+                    values,
+                    a,
+                    s,
+                    rope,
+                    k,
+                    v
+                );
+            }
+            self.split_attention(partials)?;
+            proj!(
+                mx.attn_out,
+                weight("attn_output.weight"),
+                512,
+                512,
+                att_out,
+                a,
+                s
+            );
             for op in &mut self.ops[branch_start..] {
                 op.branch = true;
             }
+            self.use_formats(false, mx.ssm_out);
             let history = z!(896 * 4);
             let conv_w = self.floats(&weight("ssm_conv1d.weight").floats)?;
             let conv_b = self.floats(&weight("ssm_conv1d.bias").floats)?;
@@ -558,27 +1081,52 @@ impl Engine {
             op!(
                 "mamba", 768, meta, input, conv, state, dt, decay, skip, ma, ms
             );
-            proj!(weight("ssm_out.weight"), 512, 768, m_out, ma, ms);
+            proj!(
+                mx.ssm_out,
+                weight("ssm_out.weight"),
+                512,
+                768,
+                m_out,
+                ma,
+                ms
+            );
 
             let ffn_norm = self.floats(&weight("ffn_norm").floats)?;
-            op!("norm_pack", 128, x, ffn_norm, att_out, m_out, 2, a, s);
+            self.use_formats(false, mx.up);
+            op!("norm_pack", 512, x, ffn_norm, att_out, m_out, 2, a, s);
             // The residual reads both projections and must wait for attention.
             self.ops.last_mut().unwrap().join = true;
-            proj!(weight("ffn_up.weight"), 768, 512, up, a, s);
-            proj!(weight("ffn_gate.weight"), 768, 512, gate, a, s);
-            op!("swiglu", 768, up, gate, a, s);
-            proj!(weight("ffn_down.weight"), 512, 768, down, a, s);
+            // One output per pair of weight rows, packed for ffn_down in the
+            // buffer that ssm_out has consumed.
+            let fused = concat_rows([weight("ffn_up.weight"), weight("ffn_gate.weight")]);
+            let (q, d) = if mx.up {
+                self.matrix_mxfp8(&fused, 1536, 512)?
+            } else {
+                self.matrix(&fused, 1536, 512)?
+            };
+            self.use_formats(mx.up, mx.down);
+            let args = [q, d, a, s, ma, ms, meta, 1536];
+            self.gemm("_swiglu", 16, 768, &args)?;
+            proj!(mx.down, weight("ffn_down.weight"), 512, 768, down, ma, ms);
         }
         self.prefill_end = self.ops.len();
         let logits = z!(32768);
         let final_norm = self.floats(&w["output_norm.weight"].floats)?;
-        op!("norm_pack", 128, x, final_norm, down, down, 1, a, s);
-        self.op(
-            "gemm",
-            32768,
-            4,
-            &[embedding, embedding_scale, a, s, 16, logits, meta, 32768],
-        )?;
+        self.use_formats(false, mx.head);
+        op!("norm_pack", 512, x, final_norm, down, down, 1, a, s);
+        // The tied embedding stays INT8 for the lookup; MXFP8 needs its own copy.
+        let (head, head_scale) = if mx.head {
+            self.matrix_mxfp8(&w["token_embd.weight"], 32768, 512)?
+        } else {
+            (embedding, embedding_scale)
+        };
+        self.use_formats(mx.head, false);
+        #[cfg(test)]
+        {
+            self.logits = logits;
+        }
+        let args = [head, head_scale, a, s, logits, meta, 32768];
+        self.gemm("", 16, 32768, &args)?;
         op!("greedy", 128, logits, self.result, meta);
         Ok(())
     }
@@ -588,6 +1136,28 @@ impl Engine {
         Ok(out[0] as usize)
     }
     pub fn batch(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<Vec<i32>> {
+        self.submit(rows, sample)?;
+        self.collect()
+    }
+    // The logits of the rows of the last sampled step.
+    #[cfg(test)]
+    pub fn logits(&mut self, rows: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0f32; rows * 32768];
+        unsafe {
+            check(
+                (self.driver.ctx_set_current)(self.context),
+                "context selection",
+            )?;
+            check(
+                (self.driver.copy_out)(out.as_mut_ptr().cast(), self.logits, out.len() * 4),
+                "logit download",
+            )?;
+        }
+        Ok(out)
+    }
+    // Queues one step and returns while the GPU runs it, so the host can work
+    // in the meantime. collect returns its tokens.
+    pub fn submit(&mut self, rows: &[(usize, usize, usize)], sample: bool) -> Result<()> {
         self.run_steps(rows, sample, 1)
     }
     // Fixed-workload decoding only. The caller deliberately continues past EOS.
@@ -599,16 +1169,64 @@ impl Engine {
         if !(1..=64).contains(&steps) {
             return Err("Expected 1..64 decode steps".into());
         }
-        self.run_steps(rows, true, steps)
+        self.run_steps(rows, true, steps)?;
+        self.collect()
+    }
+    // Whether a GPU error has stopped the engine. A rejected call has not.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    fn destroy_graphs(&mut self) {
+        for (_, exec) in self.graphs.drain(..) {
+            unsafe {
+                (self.driver.exec_destroy)(exec);
+            }
+        }
+    }
+    // Every driver error while running is final.
+    fn stop_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            self.failed = true;
+            self.destroy_graphs();
+        }
+        result
+    }
+    // Waits for the last submitted steps and returns a token per row and step,
+    // zeros if they did not sample. Kernel faults usually surface here.
+    pub fn collect(&mut self) -> Result<Vec<i32>> {
+        if self.failed {
+            return Err(FAILED.into());
+        }
+        let mut out = vec![0i32; self.submitted.0];
+        if self.submitted.1 {
+            let copied = unsafe {
+                check(
+                    (self.driver.ctx_set_current)(self.context),
+                    "context selection",
+                )
+                .and_then(|_| {
+                    check(
+                        (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
+                        "result download",
+                    )
+                })
+            };
+            self.stop_on_error(copied)?;
+        }
+        Ok(out)
     }
     fn run_steps(
         &mut self,
         rows: &[(usize, usize, usize)],
         sample: bool,
         steps: usize,
-    ) -> Result<Vec<i32>> {
+    ) -> Result<()> {
+        self.submitted = (0, false);
+        if self.failed {
+            return Err(FAILED.into());
+        }
         let mut meta = Vec::with_capacity(rows.len() * 5);
-        let mut seen = [false; 256];
+        let mut seen = vec![false; self.capacity];
         for &(slot, pos, id) in rows {
             if slot >= self.capacity
                 || pos.saturating_add(steps) > self.context_len
@@ -622,8 +1240,19 @@ impl Engine {
         }
         meta.resize(rows.len() * 5, 0);
         if rows.is_empty() {
-            return Ok(vec![]);
+            return Ok(());
         }
+        let launched = self.launch_steps(rows, &meta, sample, steps);
+        self.stop_on_error(launched)
+    }
+    // The part of run_steps that calls the driver, after the rows are checked.
+    fn launch_steps(
+        &mut self,
+        rows: &[(usize, usize, usize)],
+        meta: &[i32],
+        sample: bool,
+        steps: usize,
+    ) -> Result<()> {
         unsafe {
             check(
                 (self.driver.ctx_set_current)(self.context),
@@ -638,10 +1267,11 @@ impl Engine {
             } else {
                 self.prefill_end
             };
-            let mode = sample as usize;
-            let (width, exec) = self.graphs[mode];
-            let stable = self.previous[mode] == rows.len();
-            self.previous[mode] = rows.len();
+            // A graph fixes the grids, so the split count is fixed for the
+            // whole chunk and is part of the cache key.
+            let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
+            let splits = attention_splits(rows.len(), longest, self.kv_int8);
+            let shape = (sample, rows.len(), splits);
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
                 for op in &mut self.ops[..end] {
@@ -661,78 +1291,160 @@ impl Engine {
                     } else {
                         stream
                     };
-                    let mut params = [ptr::null_mut(); 12];
-                    for (p, arg) in params[..op.args.len()].iter_mut().zip(&mut op.args) {
-                        *p = (arg as *mut u64).cast();
+                    let launch = |function, grid_x: usize, args: &mut Vec<u64>, block: usize| {
+                        let mut params = [ptr::null_mut(); 12];
+                        for (p, arg) in params[..args.len()].iter_mut().zip(args) {
+                            *p = (arg as *mut u64).cast();
+                        }
+                        check(
+                            (self.driver.launch)(
+                                function,
+                                grid_x as u32,
+                                rows.len().div_ceil(op.tile) as u32,
+                                1,
+                                block as u32,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                ptr::null_mut(),
+                            ),
+                            "kernel launch",
+                        )
+                    };
+                    let (grid, block) = (op.grid, op.block);
+                    match &mut op.split {
+                        Some(split) if splits > 1 => {
+                            launch(split.tiles, grid * splits, &mut split.tiles_args, block)?;
+                            launch(split.merge, grid, &mut split.merge_args, block)?;
+                        }
+                        _ => launch(op.function, grid, &mut op.args, block)?,
                     }
-                    let block = (op.width & op.width.wrapping_neg()).min(128);
-                    check(
-                        (self.driver.launch)(
-                            op.function,
-                            (op.width / block) as u32,
-                            rows.len().div_ceil(op.tile) as u32,
-                            1,
-                            block as u32,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            ptr::null_mut(),
-                        ),
-                        "kernel launch",
-                    )?;
                 }
                 Ok(())
             };
             let mut dispatch = dispatch;
-            if width == rows.len() {
-                check((self.driver.replay)(exec, ptr::null_mut()), "graph replay")?;
-            } else if stable && !self.capture.is_null() {
-                // Capture only repeated shapes. Replay on the default stream so
-                // synchronous metadata and result copies remain ordered.
+            let cached = self.graphs.iter().position(|g| g.0 == shape);
+            // Taken out of the cache; it returns once it has run.
+            let mut graph = cached.map(|i| self.graphs.remove(i).1);
+            if graph.is_none() && !self.capture.is_null() && !self.graphs_oom {
+                // Capture a shape on first sight: most come back, and a capture
+                // costs less than two steps without a graph. Replay on the default
+                // stream so synchronous metadata and result copies remain ordered.
                 check((self.driver.begin)(self.capture, 1), "begin capture")?;
                 let launched = dispatch(self.capture);
-                let mut graph = ptr::null_mut();
-                let ended = (self.driver.end)(self.capture, &mut graph);
-                let mut next = ptr::null_mut();
+                let mut captured = ptr::null_mut();
+                let ended = (self.driver.end)(self.capture, &mut captured);
+                let mut exec = ptr::null_mut();
                 let built = launched
                     .and_then(|_| check(ended, "end capture"))
-                    .and_then(|_| {
-                        check(
-                            (self.driver.instantiate)(&mut next, graph, 0),
-                            "instantiate",
-                        )
-                    });
-                if !graph.is_null() {
-                    (self.driver.graph_destroy)(graph);
+                    .map(|_| (self.driver.instantiate)(&mut exec, captured, 0));
+                if !captured.is_null() {
+                    (self.driver.graph_destroy)(captured);
                 }
-                built?;
-                if !exec.is_null() {
-                    (self.driver.exec_destroy)(exec);
+                match built? {
+                    // Graphs only save time: run without this one and stop
+                    // capturing. The cached ones have their memory and keep
+                    // replaying; freed, they could not be captured again.
+                    OUT_OF_MEMORY => {
+                        self.graphs_oom = true;
+                        eprintln!("CUDA: out of memory for a launch graph; capturing no more");
+                    }
+                    code => {
+                        check(code, "instantiate")?;
+                        graph = Some(exec);
+                    }
                 }
-                self.graphs[mode] = (rows.len(), next);
-                check((self.driver.replay)(next, ptr::null_mut()), "graph launch")?;
-            } else {
-                dispatch(ptr::null_mut())?;
             }
             // The default stream orders replays without a host round trip.
-            for _ in 1..steps {
-                let (cached_width, graph) = self.graphs[mode];
-                if cached_width == rows.len() {
-                    check((self.driver.replay)(graph, ptr::null_mut()), "chunk replay")?;
+            let ran = (0..steps).try_for_each(|_| match graph {
+                Some(exec) => check((self.driver.replay)(exec, ptr::null_mut()), "graph replay"),
+                None => dispatch(ptr::null_mut()),
+            });
+            if let Some(exec) = graph {
+                if ran.is_err() {
+                    (self.driver.exec_destroy)(exec);
                 } else {
-                    dispatch(ptr::null_mut())?;
+                    if self.graphs.len() == GRAPHS {
+                        (self.driver.exec_destroy)(self.graphs.remove(0).1);
+                    }
+                    self.graphs.push((shape, exec));
                 }
             }
-            let mut out = vec![0i32; rows.len() * steps];
-            if sample {
-                check(
-                    (self.driver.copy_out)(out.as_mut_ptr().cast(), self.result, out.len() * 4),
-                    "result download",
-                )?;
+            ran?;
+            #[cfg(test)]
+            if cached.is_some() {
+                self.cached_steps += steps;
             }
-            Ok(out)
+            self.submitted = (rows.len() * steps, sample);
+            Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn targets() {
+        assert_eq!(arch_candidates(12, 0, true), [120, 100, 90, 89, 86, 80]);
+        assert_eq!(
+            arch_candidates(12, 0, false),
+            [120, 100, 90, 89, 86, 80, 75]
+        );
+        // Newer and unlisted devices start at the closest older target.
+        assert_eq!(arch_candidates(13, 0, true)[0], 120);
+        assert_eq!(arch_candidates(8, 7, true), [86, 80]);
+        assert_eq!(arch_candidates(8, 0, true), [80]);
+        assert_eq!(arch_candidates(7, 5, false), [75]);
+        assert!(check_device(7, 5).is_ok());
+        let old = check_device(7, 0).unwrap_err();
+        assert!(old.contains("7.0") && old.contains("7.5"), "{old}");
+    }
+    #[test]
+    fn target_cascade() {
+        let mut tried = vec![];
+        let built = first_target(&[90, 86, 80], |arch| {
+            tried.push(arch);
+            match arch {
+                86 => Ok("module"),
+                _ => Err(BuildError::Target(format!("sm_{arch}"))),
+            }
+        });
+        assert_eq!((built, tried), (Ok((86, "module")), vec![90, 86]));
+        let all_fail =
+            first_target::<()>(&[90, 80], |arch| Err(BuildError::Target(format!("{arch}"))));
+        assert_eq!(all_fail, Err("80".into()));
+        let mut tried = 0;
+        let stopped = first_target::<()>(&[90, 80], |_| {
+            tried += 1;
+            Err(BuildError::Stop("no clang".into()))
+        });
+        assert_eq!((stopped, tried), (Err("no clang".into()), 1));
+    }
+    #[test]
+    fn mxfp8_weights() {
+        let table = std::array::from_fn(|i| e4m3_value(i as u8));
+        assert_eq!((table[0], table[1], table[126]), (0., 1. / 512., 448.));
+        // Ties go to the even code, larger values saturate.
+        assert_eq!(e4m3(17., &table), e4m3(16., &table));
+        assert_eq!(e4m3(19., &table), e4m3(20., &table));
+        assert_eq!(e4m3(-1000., &table), 0xfe);
+        // 448 = 1.75 * 2^8 still fits, the next value needs a larger scale.
+        assert_eq!(ue8m0_for(448.), 127);
+        assert_eq!(ue8m0_for(449.), 128);
+        let mut block = [0i8; 32];
+        assert_eq!(mxfp8_block(&block, 0.5, &table), ([0; 32], 0));
+        block[0] = -128;
+        block[1] = 112;
+        block[2] = 19;
+        let (codes, sf) = mxfp8_block(&block, 0.25, &table);
+        let decoded = codes.map(|c| {
+            let sign = if c & 0x80 == 0 { 1. } else { -1. };
+            sign * e4m3_value(c & 0x7f) * 2f32.powi(i32::from(sf) - 127)
+        });
+        // 19 has five significant bits, one more than e4m3 holds.
+        assert_eq!(decoded[..3], [-32., 28., 5.]);
     }
 }
