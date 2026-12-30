@@ -101,7 +101,7 @@ def compile_kernel(path, arch, context, int8):
         subprocess.run(
             ["clang++", "-O3", "-ffp-contract=off", "-x", "cuda", "--cuda-device-only",
              "-nocudainc", "-nocudalib", "-S", f"--cuda-gpu-arch=sm_{arch}", "-DFP16_PROJ=0",
-             "-DTENSOR=1", "-DASYNC_LOAD=0", "-DI8_STATE=1", "-DHALF_STATE=1",
+             "-DTENSOR=1", "-DASYNC_LOAD=0", "-DSTATE_BITS=8", "-DFAST_NORM=1",
              f"-DCONTEXT={context}", f"-DKV_INT8={int(int8)}", cu, "-o", ptx], check=True)
         with open(ptx, "rb") as file:
             return file.read() + b"\0"

@@ -63,7 +63,8 @@ pub struct Args {
     /// Tokens per slot including input and output (1–8192).
     #[arg(long, help_heading="Memory and batching", default_value_if("turbo","true","2048"), default_value_t=CONTEXT as u32, value_parser=clap::value_parser!(u32).range(1..=8192))]
     pub context_length: u32,
-    /// Attention cache precision. INT8 saves memory. Default FP16 on CUDA, FP32 on CPU.
+    /// Attention cache precision. Turbo defaults to INT8 on Ada GPUs with up to 34 SMs.
+    /// Otherwise CUDA defaults to FP16 and CPU to FP32.
     #[arg(
         long,
         help_heading = "Memory and batching",
@@ -108,6 +109,9 @@ pub struct Args {
     /// Store Mamba state in INT8 (overrides FP16, can change output).
     #[arg(long, help_heading = "CUDA")]
     pub cuda_i8: bool,
+    /// Experimental signed INT4 Mamba state. Overrides Turbo's INT8 state. May reduce quality.
+    #[arg(long, help_heading = "CUDA", conflicts_with = "cuda_i8")]
+    pub cuda_i4_state: bool,
     /// Reuse captured GPU launch plans for steps with the same number of active streams.
     #[arg(long, help_heading = "CUDA")]
     pub cuda_graphs: bool,
@@ -133,6 +137,13 @@ pub struct Args {
 }
 
 impl Args {
+    pub fn int8_kv(&self, small_ada: bool) -> bool {
+        match self.kv_cache_format {
+            Some(format) => format == Format::Int8,
+            None => self.turbo && small_ada,
+        }
+    }
+
     pub fn select(&self) -> Result<Option<usize>, String> {
         use Runtime::*;
         let runtime = if self.cpu { Some(Cpu) } else { self.runtime };
@@ -140,6 +151,7 @@ impl Args {
             || self.turbo
             || self.cuda_fast
             || self.cuda_i8
+            || self.cuda_i4_state
             || self.cuda_graphs
             || self.cuda_parallel
             || self.cuda_async
@@ -284,6 +296,35 @@ mod tests {
              prompt need 20 <= P <= context length - 64 (context length 83)"
         );
     }
+    #[test]
+    fn int4_state_is_opt_in() {
+        let turbo = Args::try_parse_from(["falconrs", "--turbo"]).unwrap();
+        assert!(!turbo.cuda_i4_state);
+        let args = Args::try_parse_from(["falconrs", "--turbo", "--cuda-i4-state"]).unwrap();
+        assert!(args.cuda_i4_state);
+        assert!(Args::try_parse_from(["falconrs", "--cuda-i8", "--cuda-i4-state"]).is_err());
+        assert!(
+            Args::try_parse_from(["falconrs", "--cpu", "--cuda-i4-state"])
+                .unwrap()
+                .select()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cuda_kv_defaults_and_overrides() {
+        let turbo = Args::try_parse_from(["falconrs", "--turbo"]).unwrap();
+        assert!(turbo.int8_kv(true));
+        assert!(!turbo.int8_kv(false));
+        assert!(!Args::try_parse_from(["falconrs"]).unwrap().int8_kv(true));
+        for (format, expected) in [("fp16", false), ("int8", true)] {
+            let args =
+                Args::try_parse_from(["falconrs", "--turbo", "--kv-cache-format", format]).unwrap();
+            assert_eq!(args.int8_kv(true), expected);
+            assert_eq!(args.int8_kv(false), expected);
+        }
+    }
+
     #[test]
     fn gpu_series() {
         for (name, capability) in [("40xx", (8, 9)), ("50xx", (12, 0))] {

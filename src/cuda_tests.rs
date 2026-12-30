@@ -36,16 +36,24 @@ fn cuda_matches_cpu_prefix() -> Result<(), Box<dyn Error>> {
 #[ignore = "requires local GGUF, CUDA and enough GPU memory for 256 slots"]
 fn cuda_full_batch_and_slot_reuse() -> Result<(), Box<dyn Error>> {
     let model = gguf::load(&fs::read(model_path()?)?)?;
-    for format in ["fp16", "int8"] {
-        let args = cli::Args::try_parse_from([
-            "falconrs",
-            "--runtime",
-            "cuda",
-            "--context-length",
-            "260",
-            "--kv-cache-format",
-            format,
-        ])?;
+    for (format, state) in [
+        ("fp16", None),
+        ("int8", None),
+        ("int8", Some("--cuda-i4-state")),
+    ] {
+        let args = cli::Args::try_parse_from(
+            [
+                "falconrs",
+                "--runtime",
+                "cuda",
+                "--context-length",
+                "260",
+                "--kv-cache-format",
+                format,
+            ]
+            .into_iter()
+            .chain(state),
+        )?;
         let mut engine = cuda::Engine::from_args(&model.weights, 256, 0, &args)?;
         let rows: Vec<_> = (0..256).map(|i| (i, 0, 500 + i % 2)).collect();
         let first = engine.batch(&rows, true)?;
@@ -112,6 +120,8 @@ fn cuda_large_batch() -> Result<(), Box<dyn Error>> {
         "--runtime",
         "cuda",
         "--turbo",
+        "--kv-cache-format",
+        "fp16",
         "--context-length",
         "8192",
     ])?;

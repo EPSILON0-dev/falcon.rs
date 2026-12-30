@@ -798,6 +798,8 @@ impl Engine {
         }
         let fp16 = args.cuda_fp16;
         let tensor = major >= 8 && (capacity >= 16 || fp16 || mxfp8.enabled);
+        let small_ada = (1..=34).contains(&sms);
+        let int8 = args.int8_kv(small_ada);
         let mut engine = Self {
             graphs: Vec::with_capacity(GRAPHS),
             submitted: (0, false),
@@ -826,11 +828,11 @@ impl Engine {
             result: 0,
             capacity,
             context_len: args.context_length as usize,
-            small_ada: (1..=34).contains(&sms),
-            kv_int8: args.kv_cache_format == Some(crate::cli::Format::Int8),
+            small_ada,
+            kv_int8: int8,
             pos: 0,
         };
-        let int8 = args.kv_cache_format == Some(crate::cli::Format::Int8);
+
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if fp16 && !tensor {
             return Err("FP16 projections require SM 8.0+".into());
@@ -865,8 +867,16 @@ impl Engine {
         let output = base.join("kernels.ptx");
         std::fs::write(&source, include_str!("../kernels/cuda/falcon.cu"))
             .map_err(|e| e.to_string())?;
-        let i8_state = args.turbo || args.cuda_i8;
-        let half_state = args.turbo || args.cuda_fast;
+        let state_bits: usize = if args.cuda_i4_state {
+            4
+        } else if args.turbo || args.cuda_i8 {
+            8
+        } else if args.cuda_fast {
+            16
+        } else {
+            32
+        };
+
         let build = |arch: &str, formats: usize| -> std::result::Result<Module, BuildError> {
             use BuildError::{Stop, Target};
             let compile = std::process::Command::new("clang++")
@@ -886,8 +896,11 @@ impl Engine {
                 .arg(format!("-DFP16_PROJ={}", u8::from(fp16)))
                 .arg(format!("-DTENSOR={}", u8::from(tensor)))
                 .arg(format!("-DASYNC_LOAD={}", u8::from(args.cuda_async)))
-                .arg(format!("-DI8_STATE={}", u8::from(i8_state)))
-                .arg(format!("-DHALF_STATE={}", u8::from(half_state)))
+                .arg(format!("-DSTATE_BITS={state_bits}"))
+                .arg(format!(
+                    "-DFAST_NORM={}",
+                    u8::from(args.turbo || args.cuda_fast)
+                ))
                 .arg(format!("-DCONTEXT={}", engine.context_len))
                 .arg(format!("-DKV_INT8={}", u8::from(int8)))
                 .arg(&source)
@@ -936,16 +949,18 @@ impl Engine {
         }
         engine.module = engine.modules[0];
         eprintln!(
-            "CUDA: {}",
+            "CUDA: {} (KV cache: {}, Mamba state: {}{state_bits})",
             devices()
                 .get(device_index)
                 .map(String::as_str)
-                .unwrap_or("NVIDIA GPU")
+                .unwrap_or("NVIDIA GPU"),
+            if int8 { "INT8" } else { "FP16" },
+            if state_bits <= 8 { "INT" } else { "FP" }
         );
         // Size every buffer first: a batch that cannot fit fails here with the
         // sizes, not somewhere in the middle of allocating it.
         engine.planning = true;
-        engine.setup(w, int8, half_state, i8_state)?;
+        engine.setup(w, int8, state_bits)?;
         engine.planning = false;
         engine.ops.clear();
         // Read before anything is allocated, also for the report of a failure.
@@ -953,7 +968,7 @@ impl Engine {
         if engine.bytes > free {
             return Err(engine.memory_error(int8, free, total));
         }
-        if let Err(error) = engine.setup(w, int8, half_state, i8_state) {
+        if let Err(error) = engine.setup(w, int8, state_bits) {
             // Fragmentation, or another process took memory in the meantime.
             if error != NO_MEMORY {
                 return Err(error);
@@ -979,7 +994,7 @@ impl Engine {
         }
         Ok(engine)
     }
-    fn setup(&mut self, w: &Weights, int8: bool, half_state: bool, i8_state: bool) -> Result<()> {
+    fn setup(&mut self, w: &Weights, int8: bool, state_bits: usize) -> Result<()> {
         let c = self.capacity;
         let context = self.context_len;
         self.meta = self.alloc(c * 5 * 4, None)?;
@@ -1110,17 +1125,14 @@ impl Engine {
             let conv_w = self.floats(&weight("ssm_conv1d.weight").floats)?;
             let conv_b = self.floats(&weight("ssm_conv1d.bias").floats)?;
             op!("conv", 896, meta, input, history, conv_w, conv_b, conv);
-            let state = self.alloc(
-                c * 768
-                    * if i8_state {
-                        68
-                    } else if half_state {
-                        128
-                    } else {
-                        256
-                    },
-                None,
-            )?;
+            // FP32 scales per channel: four for INT4 and one for INT8.
+            let channel_bytes = 64 * state_bits / 8
+                + match state_bits {
+                    4 => 16,
+                    8 => 4,
+                    _ => 0,
+                };
+            let state = self.alloc(c * 768 * channel_bytes, None)?;
             let dt = self.floats(&weight("ssm_dt.bias").floats)?;
             let decay = self.floats(&weight("ssm_a").floats)?;
             let skip = self.floats(&weight("ssm_d").floats)?;
