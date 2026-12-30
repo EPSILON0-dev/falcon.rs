@@ -4,7 +4,7 @@ A Rust inference engine for **Falcon-H1-Tiny-90M-Instruct**. It runs the Q8_0 GG
 
 On an RTX 5080 16 GB, the engine decodes **~138,000 aggregate tokens/s** across 256 concurrent sequences on a short prompt, about **540 tokens/s per sequence**. A single sequence runs at ~2,500 tokens/s. On the same short-prompt workload, the RTX 4060 Ti 16 GB reached **48,520 aggregate tokens/s** with INT8 KV. With FP16 KV it reached **45,192**, up **42%** from the [earlier Turbo median of 31,807](BENCHMARK.md#rtx-4060-ti-16-gb-results). [See the benchmark setup and trade-offs](BENCHMARK.md).
 
-> This is just a vibe-coded “what if?” experiment. It’s nowhere near useful or polished. It should go without saying: _don't use this anywhere near production_.
+> So vibe coded our ahh not even listed as contributors...
 
 ## Quick start
 
