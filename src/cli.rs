@@ -13,6 +13,23 @@ pub enum Format {
     Int8,
 }
 
+#[derive(Clone, Copy, ValueEnum, Debug)]
+pub enum GpuSeries {
+    #[value(name = "40xx")]
+    Ada,
+    #[value(name = "50xx")]
+    Blackwell,
+}
+
+impl GpuSeries {
+    pub fn capability(self) -> (i32, i32) {
+        match self {
+            Self::Ada => (8, 9),
+            Self::Blackwell => (12, 0),
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(
     version,
@@ -37,6 +54,9 @@ pub struct Args {
     /// Zero-based index from --device-list within the runtime.
     #[arg(long, help_heading = "Device")]
     device: Option<usize>,
+    /// Select the first matching CUDA GPU, or require --device to match.
+    #[arg(long, help_heading = "CUDA", conflicts_with = "device_list")]
+    gpu_series: Option<GpuSeries>,
     /// List devices and exit without loading weights.
     #[arg(long, help_heading = "Device")]
     pub device_list: bool,
@@ -116,7 +136,8 @@ impl Args {
     pub fn select(&self) -> Result<Option<usize>, String> {
         use Runtime::*;
         let runtime = if self.cpu { Some(Cpu) } else { self.runtime };
-        let cuda_flags = self.turbo
+        let cuda_flags = self.gpu_series.is_some()
+            || self.turbo
             || self.cuda_fast
             || self.cuda_i8
             || self.cuda_graphs
@@ -127,6 +148,9 @@ impl Args {
         let require_cuda = cuda_flags || self.benchmark || runtime == Some(Cuda);
         if require_cuda && runtime == Some(Cpu) {
             return Err("CUDA options and --benchmark cannot be used with CPU".into());
+        }
+        if let Some(series) = self.gpu_series {
+            return cuda::select_series(series, self.device).map(Some);
         }
         let devices = if runtime == Some(Cpu) {
             vec![]
@@ -261,8 +285,17 @@ mod tests {
         );
     }
     #[test]
+    fn gpu_series() {
+        for (name, capability) in [("40xx", (8, 9)), ("50xx", (12, 0))] {
+            let args = Args::try_parse_from(["falconrs", "--gpu-series", name, "--cpu"]).unwrap();
+            assert_eq!(args.gpu_series.unwrap().capability(), capability);
+            assert!(args.select().is_err());
+        }
+    }
+    #[test]
     fn invalid_options() {
         for (flag, value) in [
+            ("--gpu-series", "30xx"),
             ("--batch-size", "0"),
             ("--batch-size", "1025"),
             ("--context-length", "0"),

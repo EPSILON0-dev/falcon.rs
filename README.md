@@ -2,7 +2,7 @@
 
 A Rust inference engine for **Falcon-H1-Tiny-90M-Instruct**. It runs the Q8_0 GGUF on NVIDIA GPUs with custom CUDA kernels or on a CPU with a Rust reference implementation.
 
-On an RTX 5080 16 GB, the engine decodes **~138,000 aggregate tokens/s** across 256 concurrent sequences on a short prompt, about **540 tokens/s per sequence**. A single sequence runs at ~2,500 tokens/s. An earlier version reached ~32,000 tokens/s on an RTX 4060 Ti 16 GB. [See the benchmark setup and trade-offs](BENCHMARK.md).
+On an RTX 5080 16 GB, the engine decodes **~138,000 aggregate tokens/s** across 256 concurrent sequences on a short prompt, about **540 tokens/s per sequence**. A single sequence runs at ~2,500 tokens/s. On the same short-prompt workload, the RTX 4060 Ti 16 GB reached **45,192 aggregate tokens/s**, up **42%** from the [earlier Turbo median of 31,807](BENCHMARK.md#rtx-4060-ti-16-gb-results). [See the benchmark setup and trade-offs](BENCHMARK.md).
 
 > This is just a vibe-coded “what if?” experiment. It’s nowhere near useful or polished. It should go without saying: _don't use this anywhere near production_.
 
@@ -22,6 +22,15 @@ make download-model
 The download target fetches the [Q8_0 weights from TII](https://huggingface.co/tiiuae/Falcon-H1-Tiny-90M-Instruct-GGUF) into `model/`. Keep a single GGUF there. The loader expects this specific architecture and tensor layout. It rejects a file whose tensors are missing, duplicated, of the wrong type or shape or not finite, or whose vocabulary does not fit the tokenizer, and says what is wrong.
 
 The engine selects CUDA when available and otherwise uses CPU. Use `--runtime cpu` or `--runtime cuda` to choose explicitly. CUDA needs compute capability 7.5 (Turing) or newer. INT8 Tensor Core projections are used on 8.0+ for capacities of at least 16 slots. If `clang++` or the driver does not support the GPU's own target, the engine tries older ones and prints which one it uses.
+
+### Select a GPU series
+
+`--gpu-series 40xx` selects the first visible CUDA device with compute capability 8.9 (Ada). Use `--gpu-series 50xx` for 12.0 (Blackwell). This checks compute capability, so compatible non-GeForce cards also match. Combine it with `--device N` to require a specific index to match. A mismatch stops the run. Omit the flag for automatic selection.
+
+```sh
+./target/release/falconrs --gpu-series 40xx --turbo --server
+./target/release/falconrs --gpu-series 50xx --turbo --server
+```
 
 ## Serve requests
 
@@ -72,6 +81,24 @@ make benchmark BENCH_ARGS="--turbo --batch-size 64 --context-length 8192"
 ```
 
 The decode benchmark warms up the engine, processes a 20-token prompt and times 64 generation steps per slot, continuing past EOS. It reports time to first token separately. A configured 8K context still uses the same short prompt.
+
+### RTX 4060 Ti 16 GB
+
+Median aggregate decode tokens/s over three runs with Turbo and the default FP16 KV cache
+
+| Streams | Decode positions | Tokens/s |
+| ---: | ---: | ---: |
+| 256 | 20–83 | 45,192 |
+| 128 | 1,984–2,047 | 8,126 |
+
+```sh
+make benchmark BENCH_ARGS="--gpu-series 40xx --turbo"
+make benchmark BENCH_ARGS="--gpu-series 40xx --turbo --batch-size 128 --benchmark-position 1984"
+```
+
+The second command jumps to a high position after the short prompt to measure attention cost. On Ada GPUs with up to 34 streaming multiprocessors, the engine now skips split-K attention for FP16 caches at 128 or more active rows. This avoids writing and merging partial results. At 128 streams the median rose from 7,850 to 8,126 tokens/s (+3.5%) versus `df5c3a8`. All six token traces matched. The short-prompt workload already used a single attention pass.
+
+### Server throughput
 
 To include prompt processing, streaming and HTTP overhead, start the Turbo server and run:
 

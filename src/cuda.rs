@@ -169,6 +169,53 @@ impl Drop for Driver {
     }
 }
 
+fn device_info(driver: &Driver, device_index: usize) -> Result<(i32, i32, i32)> {
+    let mut major = 0;
+    let mut minor = 0;
+    let mut dev = 0;
+    unsafe {
+        check(
+            (driver.device_get)(&mut dev, device_index as i32),
+            "device selection",
+        )?;
+        check(
+            (driver.attribute)(&mut major, 75, dev),
+            "compute capability",
+        )?;
+        check(
+            (driver.attribute)(&mut minor, 76, dev),
+            "compute capability",
+        )?;
+    }
+    Ok((dev, major, minor))
+}
+
+pub fn select_series(series: crate::cli::GpuSeries, index: Option<usize>) -> Result<usize> {
+    let driver = Driver::load()?;
+    let mut count = 0;
+    unsafe {
+        check((driver.device_count)(&mut count), "device count")?;
+    }
+    let target = series.capability();
+    for i in 0..count as usize {
+        if index.is_some_and(|id| id != i) {
+            continue;
+        }
+        let (_, major, minor) = device_info(&driver, i)?;
+        if (major, minor) == target {
+            return Ok(i);
+        }
+    }
+    let which = index.map_or_else(
+        || "No available CUDA devices".to_string(),
+        |id| format!("CUDA device {id} is missing or does not"),
+    );
+    Err(format!(
+        "{which} match compute capability {}.{}; try --device-list",
+        target.0, target.1
+    ))
+}
+
 pub fn devices() -> Vec<String> {
     let Ok(d) = Driver::load() else { return vec![] };
     unsafe {
@@ -372,8 +419,14 @@ struct Split {
 // did not pay. INT8 blocks hold less in registers and kept gaining up to about
 // 8192, also with 256 rows. Powers of two keep the splits, and with them the
 // captured graph, stable as rows grow.
-fn attention_splits(rows: usize, longest: usize, int8: bool) -> usize {
-    let (blocks, most_rows) = if int8 { (8192, 256) } else { (1024, 255) };
+// On the 34-SM RTX 4060 Ti, 128 rows already fill the GPU with FP16
+// work. Skip the partial writes and merge at that width and above.
+fn attention_splits(rows: usize, longest: usize, int8: bool, small_ada: bool) -> usize {
+    let (blocks, most_rows) = if int8 {
+        (8192, 256)
+    } else {
+        (1024, if small_ada { 127 } else { 255 })
+    };
     if rows > most_rows {
         return 1;
     }
@@ -445,6 +498,7 @@ pub struct Engine {
     result: DevicePtr,
     capacity: usize,
     context_len: usize,
+    small_ada: bool,
     kv_int8: bool,
     pos: usize,
 }
@@ -717,24 +771,15 @@ impl Engine {
         args: &Args,
     ) -> Result<Self> {
         let driver = Driver::load()?;
-        let mut major = 0;
-        let mut minor = 0;
-        let mut dev = 0;
         let mut context = ptr::null_mut();
-        unsafe {
-            check(
-                (driver.device_get)(&mut dev, device_index as i32),
-                "device selection",
-            )?;
-            check(
-                (driver.attribute)(&mut major, 75, dev),
-                "compute capability",
-            )?;
-            check(
-                (driver.attribute)(&mut minor, 76, dev),
-                "compute capability",
-            )?;
-            check_device(major, minor)?;
+        let (dev, major, minor) = device_info(&driver, device_index)?;
+        check_device(major, minor)?;
+        let mut sms = 0;
+        if (major, minor) == (8, 9) {
+            // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            unsafe {
+                check((driver.attribute)(&mut sms, 16, dev), "SM count")?;
+            }
         }
         if args.cuda_mxfp8 && (major, minor) != (12, 0) {
             return Err(format!(
@@ -781,6 +826,7 @@ impl Engine {
             result: 0,
             capacity,
             context_len: args.context_length as usize,
+            small_ada: (1..=34).contains(&sms),
             kv_int8: args.kv_cache_format == Some(crate::cli::Format::Int8),
             pos: 0,
         };
@@ -1270,7 +1316,7 @@ impl Engine {
             // A graph fixes the grids, so the split count is fixed for the
             // whole chunk and is part of the cache key.
             let longest = rows.iter().map(|row| row.1).max().unwrap_or(0) + steps;
-            let splits = attention_splits(rows.len(), longest, self.kv_int8);
+            let splits = attention_splits(rows.len(), longest, self.kv_int8, self.small_ada);
             let shape = (sample, rows.len(), splits);
             let dispatch = |stream: Ctx| -> Result<()> {
                 let mut in_branch = false;
@@ -1386,6 +1432,14 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ada_attention_schedule() {
+        assert_eq!(attention_splits(64, 2048, false, true), 8);
+        assert_eq!(attention_splits(128, 2048, false, true), 1);
+        assert_eq!(attention_splits(128, 2048, false, false), 4);
+        assert_eq!(attention_splits(128, 2048, true, true), 16);
+        assert_eq!(attention_splits(128, 84, false, true), 1);
+    }
     #[test]
     fn targets() {
         assert_eq!(arch_candidates(12, 0, true), [120, 100, 90, 89, 86, 80]);
